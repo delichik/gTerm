@@ -119,8 +119,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     anchored, deferred, div, img, prelude::*, px, AnyElement, ClipboardItem, Context, Div,
-    FontWeight, KeyDownEvent, MouseButton, ObjectFit, RenderImage, Rgba, Role, ScrollHandle,
-    SharedString, Stateful, Window,
+    FontWeight, IntoElement, KeyDownEvent, MouseButton, ObjectFit, RenderImage, Rgba, Role,
+    ScrollHandle, SharedString, Stateful, Window,
 };
 use image::{Frame, ImageBuffer, Rgba as ImageRgba};
 use yshell_gpui_wire::projection::{ThemeManagerRowData, ThemePreviewFrame};
@@ -129,6 +129,7 @@ use yshell_gpui_wire::ShellProjection;
 use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -199,24 +200,25 @@ fn theme_manager_tr(en: &'static str) -> &'static str {
         }
         // Editor copy.
         "Name" => "名称",
+        "Style" => "样式",
         "Theme name" => "样式名称",
         "Color hex" => "#rrggbb",
         "ANSI colors" => "ANSI 颜色（16 色）",
-        "Hex colors like #1e1e2e. Invalid values are rejected by the host when saving." => {
-            "十六进制颜色，如 #1e1e2e。无效值会在保存时被宿主拒绝。"
+        "Click a swatch or type hex like #1e1e2e; invalid values are rejected on save." => {
+            "点击色块选择颜色，或输入十六进制值（如 #1e1e2e）；无效值保存时会被拒绝。"
         }
-        "Click a color swatch to pick a color, or type hex like #1e1e2e. Invalid values are rejected by the host when saving." => {
-            "点击色块选择颜色，或输入十六进制值（如 #1e1e2e）。无效值会在保存时被宿主拒绝。"
-        }
-        "The native color picker is unavailable on this platform. Type a hex color like #1e1e2e in the field; the swatch is a preview only. Invalid values are rejected by the host when saving." => {
-            "此平台不提供系统颜色选择器。请在输入框中填写十六进制颜色（如 #1e1e2e）；色块仅作预览。无效值会在保存时被宿主拒绝。"
+        "Type hex like #1e1e2e; swatches are preview only." => {
+            "请输入十六进制颜色（如 #1e1e2e）；色块仅作预览。"
         }
         "Pick color..." => "选择颜色…",
         "Pick a color from the native picker; cancel leaves the draft unchanged." => {
             "通过系统颜色选择器选择颜色；取消不会修改草稿。"
         }
-        "Changes update the host draft immediately; Save persists the theme." => {
-            "修改会立即写入宿主草稿；点击“保存”后才会持久化。"
+        "Built-in styles are read-only; clone to make a custom copy." => {
+            "内置样式只读；复制为自定义样式后可编辑。"
+        }
+        "Changes apply to the preview immediately; Save keeps them." => {
+            "修改会立即反映在预览中；保存后保留。"
         }
         // Inline pending failures.
         "Applying the default theme did not complete. Try again." => {
@@ -408,9 +410,9 @@ mod color_picker {
 #[must_use]
 pub fn theme_editor_color_hint(native_picker_available: bool) -> &'static str {
     if native_picker_available {
-        "Click a color swatch to pick a color, or type hex like #1e1e2e. Invalid values are rejected by the host when saving."
+        "Click a swatch or type hex like #1e1e2e; invalid values are rejected on save."
     } else {
-        "The native color picker is unavailable on this platform. Type a hex color like #1e1e2e in the field; the swatch is a preview only. Invalid values are rejected by the host when saving."
+        "Type hex like #1e1e2e; swatches are preview only."
     }
 }
 
@@ -2285,79 +2287,24 @@ fn theme_manager_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let mut button = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        // E4: real AccessKit disabled state while the action is gated.
-        .aria_disabled(!enabled)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .border_1()
-        .text_xs();
-    button = match kind {
-        ThemeManagerButtonKind::Primary => button
-            .bg(theme.accent)
-            .text_color(theme.accent_text)
-            .font_weight(FontWeight::SEMIBOLD)
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.accent
-            }),
-        ThemeManagerButtonKind::Secondary => button
-            .bg(if focused && enabled {
-                theme.accent_soft
-            } else {
-                theme.control_bg
-            })
-            .text_color(if focused && enabled {
-                theme.text_primary
-            } else {
-                theme.text_secondary
-            })
-            .border_color(if focused && enabled {
-                theme.focus_ring
-            } else {
-                theme.border
-            }),
-        ThemeManagerButtonKind::Critical => button
-            .bg(theme.critical)
-            .text_color(theme.accent_text)
-            .font_weight(FontWeight::SEMIBOLD)
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.critical
-            }),
+    let tone = match kind {
+        ThemeManagerButtonKind::Primary => settings_style::FormButtonTone::Primary,
+        ThemeManagerButtonKind::Secondary => settings_style::FormButtonTone::Secondary,
+        ThemeManagerButtonKind::Critical => settings_style::FormButtonTone::Danger,
     };
-    if enabled {
-        button = button
-            .cursor_pointer()
-            .hover(move |style| match kind {
-                ThemeManagerButtonKind::Primary => style.bg(theme.accent_hover),
-                ThemeManagerButtonKind::Secondary => style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary),
-                ThemeManagerButtonKind::Critical => style.opacity(0.9),
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        button = button.opacity(0.5).cursor_not_allowed();
-    }
+    let button = settings_style::form_button(
+        SharedString::from(id),
+        label,
+        label,
+        tone,
+        focused,
+        enabled,
+        theme,
+        cx,
+        on_click,
+    );
     // E4: delayed hover hint mirrors the localized accessible label.
-    accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
 }
 
 /// Icon-only chrome button for global / creation actions (the toolbar `+`
@@ -2661,10 +2608,72 @@ fn theme_manager_section_title(text: &'static str, theme: &Theme) -> Div {
     div()
         .flex_none()
         .w_full()
-        .text_sm()
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.text_primary)
+        .text_color(theme.text_secondary)
         .child(text)
+}
+
+/// One-line editor identity for the shared page header: style name, built-in /
+/// custom badge and the Host style id (no repeated "Style ID" label).
+fn theme_editor_identity_line(view: &ThemeManagerView) -> String {
+    let name = view.editor_name.trim();
+    let id = view.editor_id.trim();
+    let badge = if view.editor_builtin {
+        theme_manager_tr("Built-in")
+    } else {
+        theme_manager_tr("Custom")
+    };
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !name.is_empty() {
+        parts.push(name);
+    }
+    parts.push(badge);
+    if !id.is_empty() {
+        parts.push(id);
+    }
+    parts.join(" · ")
+}
+
+/// Editor page header on the shared form-page metrics (22 px title, one-line
+/// 12.5 px description, 28 px inset) with a trailing header control (Back for
+/// the native tool window, × for the in-shell fallback).
+fn theme_editor_page_header(
+    title: &'static str,
+    description: String,
+    control: impl IntoElement,
+    theme: &Theme,
+) -> Div {
+    let mut text = div().flex().flex_col().gap_1p5().flex_1().min_w_0().child(
+        div()
+            .text_size(px(22.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child(title),
+    );
+    if !description.is_empty() {
+        text = text.child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(12.5))
+                .text_color(theme.text_secondary)
+                .child(SharedString::from(description)),
+        );
+    }
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .w_full()
+        .px(px(settings_style::FORM_PAGE_PAD_X))
+        .pt(px(24.0))
+        .pb(px(16.0))
+        .child(text)
+        .child(control)
 }
 
 /// Color chip for an editor hex draft: paints the parsed color when valid,
@@ -2764,9 +2773,9 @@ fn theme_manager_input_field(
         .gap_1()
         .w_full()
         .min_w_0()
-        .h(px(30.0))
-        .px_2()
-        .rounded_md()
+        .h(px(settings_style::FORM_CONTROL_H))
+        .px(px(10.0))
+        .rounded(px(settings_style::FORM_RADIUS))
         .bg(theme.input_bg)
         .border_1()
         .border_color(if focused && editable {
@@ -2776,8 +2785,6 @@ fn theme_manager_input_field(
         });
     if editable {
         el = el.cursor_text();
-    } else {
-        el = el.opacity(0.65);
     }
     // Stage F / task-4: a focused editable empty field keeps its caret row
     // while an inline IME preedit is painted, so composing text is visible.
@@ -2789,8 +2796,12 @@ fn theme_manager_input_field(
                 .min_w_0()
                 .truncate()
                 .when(mono, |el| el.font_family("Consolas"))
-                .text_sm()
-                .text_color(theme.text_muted)
+                .text_size(px(13.0))
+                .text_color(if editable {
+                    theme.text_muted
+                } else {
+                    theme.text_disabled
+                })
                 .child(placeholder),
         );
         if focused && editable {
@@ -2800,7 +2811,7 @@ fn theme_manager_input_field(
         let row = text_edit::line_with_caret(
             value,
             caret,
-            14.0,
+            13.0,
             theme.text_primary,
             theme.accent,
             Rgba {
@@ -2821,11 +2832,11 @@ fn theme_manager_input_field(
                 .min_w_0()
                 .truncate()
                 .when(mono, |el| el.font_family("Consolas"))
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(if editable {
                     theme.text_primary
                 } else {
-                    theme.text_muted
+                    theme.text_disabled
                 })
                 .child(SharedString::from(value.to_owned())),
         );
@@ -4463,162 +4474,90 @@ impl ShellView {
             |this, window, cx| this.theme_manager_editor_cancel(window, cx),
         );
         // In-shell sub-dialog keeps the compact ×; the native full-bleed
-        // sub-layer shows a visible "返回" control in its title row instead.
+        // sub-layer shows a visible "返回" control in its page header instead.
         let header_control = if full_bleed { back } else { close };
         let title = theme_manager_tr("Edit Terminal Style");
-        let title_size = if full_bleed { 15.0 } else { 16.0 };
-        let badge_hint = if view.editor_builtin {
-            theme_manager_tr("Built-in")
-        } else {
-            theme_manager_tr("Custom")
-        };
-        let style_id = view.editor_id.trim();
-        let header = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .w_full()
-            .px_5()
-            .when(full_bleed, |el| el.pt_3().pb_2())
-            .when(!full_bleed, |el| el.pt_4().pb_3())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(title_size))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(title),
-                            )
-                            .child(theme_manager_badge(badge_hint, !view.editor_builtin, theme)),
-                    )
-                    .when(!style_id.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .font_family("Consolas")
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(format!(
-                                    "{}：{style_id}",
-                                    theme_manager_tr("Style ID")
-                                ))),
-                        )
-                    }),
-            )
-            .child(header_control);
+        let description = theme_editor_identity_line(view);
+        let header = theme_editor_page_header(title, description, header_control, theme);
 
         // Fixed live preview strip: the Host renders `theme_manager_preview`
         // from the editor draft, so this box follows color edits while the
         // name / role / ANSI fields scroll below it.
         let preview = div()
             .flex_none()
-            .flex()
-            .flex_col()
-            .gap_2()
             .w_full()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .child(theme_manager_section_title(
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_4()
+            .child(settings_style::form_section(
                 theme_manager_tr("Preview"),
+                "",
+                theme_preview_box(view, theme, "theme-editor-preview-box", false),
                 theme,
-            ))
-            .child(theme_preview_box(
-                view,
-                theme,
-                "theme-editor-preview-box",
-                false,
             ));
-        let mut body = div()
-            .id("theme-editor-body")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_4()
-            .w_full()
-            .overflow_y_scroll()
-            .px_5()
-            .pt_1()
-            .pb_4();
-        // Name.
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .flex_none()
-                .child(theme_manager_section_title(theme_manager_tr("Name"), theme))
-                .child(self.theme_editor_text_field(view, &ThemeEditorField::Name, theme, cx)),
-        );
-        // Role colors.
-        let mut roles = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(theme_manager_section_title(
-                theme_manager_tr("Role colors"),
+
+        // Same shared section cards as Settings: Name, Role colors, ANSI colors.
+        let mut body = settings_style::form_content_body("theme-editor-body");
+        body = body.child(settings_style::form_section(
+            theme_manager_tr("Style"),
+            "",
+            settings_style::group(theme).child(settings_style::input_row(
+                theme_manager_tr("Name"),
+                "",
+                false,
+                self.theme_editor_text_field(view, &ThemeEditorField::Name, theme, cx),
+                false,
                 theme,
-            ))
-            .child(
+            )),
+            theme,
+        ));
+
+        // Role colors.
+        let mut roles_card = settings_style::group(theme);
+        for (index, role) in ThemeEditorRole::ALL.iter().copied().enumerate() {
+            if index > 0 {
+                roles_card = roles_card.child(settings_style::divider(theme));
+            }
+            roles_card = roles_card.child(self.theme_editor_role_row(view, role, theme, cx));
+        }
+        body = body.child(settings_style::form_section(
+            theme_manager_tr("Role colors"),
+            theme_manager_tr(theme_editor_color_hint(color_picker::AVAILABLE)),
+            roles_card,
+            theme,
+        ));
+
+        // 16 ANSI colors in two columns (0..7 | 8..15).
+        let mut ansi_card = settings_style::group(theme);
+        for row_index in 0u8..8 {
+            if row_index > 0 {
+                ansi_card = ansi_card.child(settings_style::divider(theme));
+            }
+            ansi_card = ansi_card.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
                     .w_full()
                     .min_w_0()
-                    .whitespace_normal()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(theme_manager_tr(theme_editor_color_hint(
-                        color_picker::AVAILABLE,
-                    ))),
+                    .flex_none()
+                    .px(px(16.0))
+                    .py_2p5()
+                    .child(self.theme_editor_ansi_cell(view, row_index, theme, cx))
+                    .child(self.theme_editor_ansi_cell(view, row_index + 8, theme, cx)),
             );
-        for role in ThemeEditorRole::ALL {
-            roles = roles.child(self.theme_editor_role_row(view, role, theme, cx));
         }
-        body = body.child(roles);
-        // 16 ANSI colors in two columns (0..7 | 8..15).
-        let mut ansi = div().flex().flex_col().gap_2().w_full().flex_none().child(
-            theme_manager_section_title(theme_manager_tr("ANSI colors"), theme),
-        );
-        for row_index in 0u8..8 {
-            let line = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .w_full()
-                .min_w_0()
-                .child(self.theme_editor_ansi_cell(view, row_index, theme, cx))
-                .child(self.theme_editor_ansi_cell(view, row_index + 8, theme, cx));
-            ansi = ansi.child(line);
-        }
-        body = body.child(ansi);
+        body = body.child(settings_style::form_section(
+            theme_manager_tr("ANSI colors"),
+            "",
+            ansi_card,
+            theme,
+        ));
+
         let note = if view.editor_builtin {
-            theme_manager_tr(
-                "Built-in styles are read-only. Clone this style to make a custom copy.",
-            )
+            theme_manager_tr("Built-in styles are read-only; clone to make a custom copy.")
         } else {
-            theme_manager_tr("Changes update the host draft immediately; Save persists the theme.")
+            theme_manager_tr("Changes apply to the preview immediately; Save keeps them.")
         };
         body = body.child(
             div()
@@ -4626,7 +4565,7 @@ impl ShellView {
                 .w_full()
                 .min_w_0()
                 .whitespace_normal()
-                .text_xs()
+                .text_size(px(12.0))
                 .text_color(if view.editor_builtin {
                     theme.caution
                 } else {
@@ -4635,15 +4574,13 @@ impl ShellView {
                 .child(note),
         );
 
-        let mut footer = div()
-            .flex_none()
+        let mut footer_left = div()
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
             .gap_2()
-            .w_full()
-            .px_5()
-            .pt_3()
-            .pb_4();
+            .flex_1()
+            .min_w_0();
         if let Some(error) = self
             .theme_manager
             .inline_error
@@ -4651,7 +4588,7 @@ impl ShellView {
             .map(str::trim)
             .filter(|text| !text.is_empty())
         {
-            footer = footer.child(theme_manager_error_line(error, theme));
+            footer_left = footer_left.child(theme_manager_error_line(error, theme));
         }
         let cancel = theme_manager_button(
             "theme-editor-cancel",
@@ -4673,14 +4610,13 @@ impl ShellView {
             cx,
             |this, window, cx| this.theme_manager_editor_save(window, cx),
         );
-        footer = footer.child(
+        let footer = settings_style::form_footer(theme).child(footer_left).child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_end()
                 .gap_2()
-                .w_full()
+                .flex_none()
                 .child(cancel)
                 .child(save),
         );
@@ -4701,10 +4637,8 @@ impl ShellView {
             })
             .when(!full_bleed, |el| el.w(px(760.0)).h(px(680.0)))
             .child(header)
-            .child(theme_manager_divider(theme))
             .child(preview)
             .child(body)
-            .child(theme_manager_divider(theme))
             .child(footer)
     }
 
@@ -4821,23 +4755,22 @@ impl ShellView {
             role.host_id()
         ));
         let chip = self.theme_editor_color_button(view, &field, &value, aria_label, theme, cx);
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(64.0))
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(role.label()),
-            )
-            .child(div().flex_1().min_w_0().child(input))
-            .child(chip)
+        settings_style::input_row(
+            role.label(),
+            "",
+            false,
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(input))
+                .child(chip),
+            false,
+            theme,
+        )
     }
 
     /// One ANSI color cell: `ANSI n` label, hex input and clickable chip preview.
@@ -4867,7 +4800,7 @@ impl ShellView {
                 div()
                     .flex_none()
                     .w(px(44.0))
-                    .text_size(px(10.0))
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(format!("ANSI {index}"))),
             )
@@ -7346,26 +7279,23 @@ mod tests {
         i18n::set_active_language(Language::EnUs);
         let with_picker = theme_editor_color_hint(true);
         assert!(
-            with_picker.contains("Click a color swatch to pick a color"),
+            with_picker.contains("Click a swatch") && with_picker.contains("#1e1e2e"),
             "{with_picker}"
         );
         let without = theme_editor_color_hint(false);
-        assert!(
-            without.contains("native color picker is unavailable"),
-            "{without}"
-        );
-        assert!(without.contains("Type a hex color"), "{without}");
+        assert!(without.contains("Type hex like #1e1e2e"), "{without}");
         assert!(without.contains("preview only"), "{without}");
+        assert!(!without.contains("Click a swatch"), "{without}");
         assert_ne!(with_picker, without);
         // The non-Windows fallback hint must be localized too (no English leak
         // in zh-CN), and never invite a dead swatch click.
         i18n::set_active_language(Language::ZhCn);
         let zh = theme_manager_tr(without);
         assert!(
-            zh.contains("系统颜色选择器") && zh.contains("十六进制"),
+            zh.contains("十六进制") && zh.contains("仅作预览"),
             "zh-CN fallback hint must be localized: {zh}"
         );
-        assert!(!zh.contains("unavailable"), "English leak: {zh}");
+        assert!(!zh.contains("preview only"), "English leak: {zh}");
         i18n::set_active_language(Language::ZhCn);
     }
 }

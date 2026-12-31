@@ -254,107 +254,106 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Light palette: neutral zinc surfaces with one blue accent, adapted from
-    /// `focus_visible.rs` / `list_example.rs` / `data_table.rs`.
+    /// Light palette — "Paper" (宣纸): a warm-stone gutter under paper-white
+    /// surfaces, graphite ink text and a muted mist-blue accent. Elevation is
+    /// carried by surface tone and a hairline border; no pure-black text.
     pub fn light() -> Self {
         Self {
             dark: false,
-            // Layers, bottom → top: gutter → white chrome → floating white card.
-            window_bg: rgb(0xf4f4f5),
-            surface_bg: rgb(0xffffff),
-            // Soft accent wash: 14 % of #2563eb over white.
-            tab_active_bg: rgb(0xe0e9fc),
-            border: rgb(0xe4e4e7),
-            // 6 % ink over any surface; scales with the layer underneath.
-            hover_bg: rgba(0x18181b0f),
-            control_bg: rgb(0xf0f0f2),
-            control_hover_bg: rgb(0xe4e4e7),
+            // Layers, bottom → top: warm stone gutter → paper surface/overlay.
+            window_bg: rgb(0xecedea),
+            surface_bg: rgb(0xfafaf8),
+            // Soft accent wash: 14 % of #2e5d80 over #fafaf8.
+            tab_active_bg: rgb(0xdde4e7),
+            border: rgb(0xdedfd9),
+            // 6 % graphite ink over any surface; scales with the layer underneath.
+            hover_bg: rgba(0x1a1c1e0f),
+            control_bg: rgb(0xf0f0ec),
+            control_hover_bg: rgb(0xe5e6e1),
             input_bg: rgb(0xffffff),
-            input_border: rgb(0xd4d4d8),
-            overlay_bg: rgb(0xffffff),
-            scrim: rgba(0x09090b66),
-            // Text: zinc-900 / zinc-700 / neutral muted; ≥ 5.1:1 on all base surfaces.
-            text_primary: rgb(0x18181b),
-            text_secondary: rgb(0x3f3f46),
-            text_muted: rgb(0x666672),
-            // Accent: #2563eb, hover 12 % toward black (white label → darker),
-            // soft wash 14 % over white, text pure white.
-            accent: rgb(0x2563eb),
-            accent_hover: rgb(0x2157cf),
+            input_border: rgb(0xc8ccc5),
+            overlay_bg: rgb(0xfafaf8),
+            scrim: rgba(0x0b101466),
+            // Text: graphite / slate / cool muted; ≥ 4.5:1 on every base surface.
+            text_primary: rgb(0x1a1c1e),
+            text_secondary: rgb(0x454b51),
+            text_muted: rgb(0x5e6872),
+            // Accent: mist blue #2e5d80, white label; hover 12 % toward black.
+            accent: rgb(0x2e5d80),
+            accent_hover: rgb(0x285271),
             accent_text: rgb(0xffffff),
-            accent_soft: rgb(0xe0e9fc),
-            // Status tones: all ≥ 4.5:1 on white, the gutter and menu surfaces.
-            success: rgb(0x15803d),
-            caution: rgb(0xb45309),
-            critical: rgb(0xc81e1e),
+            accent_soft: rgb(0xdde4e7),
+            // Status tones: all ≥ 4.5:1 on the gutter, paper and menu surfaces.
+            success: rgb(0x18794e),
+            caution: rgb(0x9c5800),
+            critical: rgb(0xbc2f3a),
             // Host terminal backdrop — purposefully identical in both themes.
             terminal_bg: rgb(0x111111),
             terminal_fg: rgb(0xcccccc),
             terminal_muted: rgb(0x8b8b8b),
             // v2 floating layers, selection and focus.
-            menu_bg: rgb(0xffffff),
-            menu_border: rgb(0xdcdce2),
-            menu_hover_bg: rgb(0xf2f2f5),
-            tooltip_bg: rgb(0x18181b),
-            tooltip_text: rgb(0xfafafa),
-            // Disabled: zinc-400, 2.86:1 on white / 2.60:1 on the gutter — reads
-            // as off while staying legible.
-            text_disabled: rgb(0x9898a3),
-            // Selection wash: 22 % of #2563eb over white (stronger than accent_soft).
-            selection_bg: rgb(0xcfddfb),
-            focus_ring: rgb(0x2563eb),
+            menu_bg: rgb(0xfafaf8),
+            menu_border: rgb(0xd2d4ce),
+            menu_hover_bg: rgb(0xf1f1ee),
+            tooltip_bg: rgb(0x1a1c1e),
+            tooltip_text: rgb(0xfafaf8),
+            // Disabled: cool gray, ≥ 2.5:1 on every surface yet clearly dimmer
+            // than muted text.
+            text_disabled: rgb(0x8f969d),
+            // Selection wash: 22 % of #2e5d80 over #fafaf8 (stronger than soft).
+            selection_bg: rgb(0xcdd7de),
+            focus_ring: rgb(0x2e5d80),
         }
     }
 
-    /// Dark palette: neutral graphite surfaces with the official `a11y.rs`
-    /// accent blue (`#89b4fa`) as the anchor. No purple-tinted Catppuccin
-    /// surfaces remain; floating layers lift one step above the chrome.
+    /// Dark palette — "Obsidian" (墨曜): cold ink-blue-black surfaces with
+    /// silver text, a raised floating layer and a muted glacial-blue accent.
+    /// Three surface steps keep depth without moving toward pitch black.
     pub fn dark() -> Self {
         Self {
             dark: true,
             // Layers, bottom → top: gutter → chrome → lifted floating card.
-            window_bg: rgb(0x18181b),
-            surface_bg: rgb(0x202024),
-            // Soft accent wash: 20 % of #89b4fa over #202024.
-            tab_active_bg: rgb(0x353e4f),
-            border: rgb(0x303038),
-            // 6 % white over any surface.
-            hover_bg: rgba(0xffffff0f),
-            control_bg: rgb(0x2c2c33),
-            control_hover_bg: rgb(0x383840),
-            input_bg: rgb(0x18181b),
-            input_border: rgb(0x3f3f49),
-            overlay_bg: rgb(0x28282f),
-            scrim: rgba(0x00000099),
-            // Text: near-white / zinc-300 / warm-neutral muted; ≥ 5:1 on base surfaces.
-            text_primary: rgb(0xe4e4e7),
-            text_secondary: rgb(0xb4b4bd),
-            text_muted: rgb(0x9999a5),
-            // Accent: #89b4fa, hover 12 % toward white (black label → lighter),
-            // soft wash 20 % over chrome, text pure black (luminance 0.449 > 0.179).
-            accent: rgb(0x89b4fa),
-            accent_hover: rgb(0x97bdfb),
+            window_bg: rgb(0x0d1014),
+            surface_bg: rgb(0x141920),
+            // Soft accent wash: 20 % of #93b9e0 over #141920.
+            tab_active_bg: rgb(0x2d3946),
+            border: rgb(0x27313d),
+            // 6 % cool white over any surface.
+            hover_bg: rgba(0xeaf2ff0f),
+            control_bg: rgb(0x202732),
+            control_hover_bg: rgb(0x2a3340),
+            input_bg: rgb(0x0e1319),
+            input_border: rgb(0x394555),
+            overlay_bg: rgb(0x1a2029),
+            scrim: rgba(0x020406d9),
+            // Text: silver / cool slate / misted muted; ≥ 4.5:1 on base surfaces.
+            text_primary: rgb(0xe9eef4),
+            text_secondary: rgb(0xb5c0cd),
+            text_muted: rgb(0x8996a6),
+            // Accent: glacial blue #93b9e0, black label; hover 12 % toward white.
+            accent: rgb(0x93b9e0),
+            accent_hover: rgb(0xa0c1e4),
             accent_text: rgb(0x000000),
-            accent_soft: rgb(0x353e4f),
-            // Status tones: all ≥ 5.2:1 on chrome and the lifted menu surface.
-            success: rgb(0x4ade80),
-            caution: rgb(0xfbbf24),
-            critical: rgb(0xf87171),
+            accent_soft: rgb(0x2d3946),
+            // Status tones: all ≥ 4.5:1 on the gutter, chrome and lifted menu.
+            success: rgb(0x5fd39a),
+            caution: rgb(0xe8b45f),
+            critical: rgb(0xf27d82),
             // Host terminal backdrop — purposefully identical in both themes.
             terminal_bg: rgb(0x111111),
             terminal_fg: rgb(0xcccccc),
             terminal_muted: rgb(0x8b8b8b),
             // v2 floating layers, selection and focus.
-            menu_bg: rgb(0x28282f),
-            menu_border: rgb(0x3d3d47),
-            menu_hover_bg: rgb(0x303038),
-            tooltip_bg: rgb(0xf4f4f5),
-            tooltip_text: rgb(0x18181b),
-            // Disabled: between muted and surface, 3.5:1 on chrome / 3.2:1 on menus.
-            text_disabled: rgb(0x74747f),
-            // Selection wash: 20 % of #89b4fa over #28282f (stronger than accent_soft).
-            selection_bg: rgb(0x3b4458),
-            focus_ring: rgb(0x89b4fa),
+            menu_bg: rgb(0x1a2029),
+            menu_border: rgb(0x303b49),
+            menu_hover_bg: rgb(0x222a35),
+            tooltip_bg: rgb(0xe9eef4),
+            tooltip_text: rgb(0x0d1014),
+            // Disabled: between muted and surface, readable but clearly off.
+            text_disabled: rgb(0x647182),
+            // Selection wash: 20 % of #93b9e0 over #1a2029 (stronger than soft).
+            selection_bg: rgb(0x323f4e),
+            focus_ring: rgb(0x93b9e0),
         }
     }
 
@@ -492,14 +491,19 @@ mod tests {
     /// bright, warm and cool. Both `accent_light` and `accent_dark` inputs get
     /// every swatch so the derivation is exercised well beyond defaults.
     const SAMPLE_ACCENTS: &[[u8; 3]] = &[
-        [0x00, 0x5f, 0xb8], // default Host light accent (deep blue)
-        [0x60, 0xcd, 0xff], // default Host dark accent (light cyan)
-        [0x10, 0x80, 0x20], // green
-        [0xca, 0x50, 0x10], // orange
+        [0x2e, 0x5d, 0x80], // Ink & Paper light accent (mist blue)
+        [0x93, 0xb9, 0xe0], // Ink & Paper dark accent (glacial blue)
+        [0x1f, 0x6f, 0x6d], // teal light
+        [0x77, 0xc6, 0xc2], // teal dark
+        [0x69, 0x52, 0x8f], // purple light
+        [0xb3, 0xa1, 0xd8], // purple dark
+        [0x2e, 0x6b, 0x50], // green light
+        [0x84, 0xc9, 0xa6], // green dark
+        [0x95, 0x55, 0x20], // orange light
+        [0xe1, 0xa7, 0x78], // orange dark
+        [0x88, 0x46, 0x6d], // magenta light
+        [0xd9, 0xa1, 0xc5], // magenta dark
         [0xf5, 0xc2, 0x00], // warm yellow
-        [0xc0, 0x39, 0x9b], // magenta
-        [0x25, 0x63, 0xeb], // v2 light accent
-        [0x89, 0xb4, 0xfa], // v2 dark accent
         [0x7a, 0x1f, 0x1f], // deep maroon
         [0x00, 0xb7, 0xc3], // teal
     ];
@@ -571,17 +575,17 @@ mod tests {
     fn app_theme_mode_and_accent_drive_the_resolved_theme() {
         let app = AppThemeState {
             mode_index: 0,
-            accent_light: [0x00, 0x5f, 0xb8],
-            accent_dark: [0x60, 0xcd, 0xff],
+            accent_light: [0x2e, 0x5d, 0x80],
+            accent_dark: [0x93, 0xb9, 0xe0],
         };
         let light = Theme::from_app_theme(&app, false);
         assert!(!light.dark);
-        assert_eq!(light.accent, rgba_from_rgb([0x00, 0x5f, 0xb8]));
+        assert_eq!(light.accent, rgba_from_rgb([0x2e, 0x5d, 0x80]));
         assert_eq!(light.accent_text, rgba_from_rgb([255, 255, 255]));
 
         let dark = Theme::from_app_theme(&app, true);
         assert!(dark.dark);
-        assert_eq!(dark.accent, rgba_from_rgb([0x60, 0xcd, 0xff]));
+        assert_eq!(dark.accent, rgba_from_rgb([0x93, 0xb9, 0xe0]));
         assert_eq!(dark.accent_text, rgba_from_rgb([0, 0, 0]));
 
         // Explicit Host modes ignore the OS flag.

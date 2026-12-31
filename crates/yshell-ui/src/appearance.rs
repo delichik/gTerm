@@ -110,53 +110,53 @@ pub struct AccentPreset {
 
 /// 6 个预设，顺序即设置页展示顺序（与规范 §3.4 表格一致）。
 pub const ACCENT_PRESETS: [AccentPreset; 6] = [
-    // Windows 蓝（默认）。
+    // 雾蓝（默认）。
     AccentPreset {
         id: "blue",
-        label_en: "Windows Blue",
-        label_zh: "Windows 蓝",
-        light: RgbColor::new(0x00, 0x5F, 0xB8),
-        dark: RgbColor::new(0x60, 0xCD, 0xFF),
+        label_en: "Mist Blue",
+        label_zh: "雾蓝",
+        light: RgbColor::new(0x2E, 0x5D, 0x80),
+        dark: RgbColor::new(0x93, 0xB9, 0xE0),
     },
     // 青。
     AccentPreset {
         id: "teal",
         label_en: "Teal",
         label_zh: "青",
-        light: RgbColor::new(0x03, 0x83, 0x87),
-        dark: RgbColor::new(0x4C, 0xC2, 0xC4),
+        light: RgbColor::new(0x1F, 0x6F, 0x6D),
+        dark: RgbColor::new(0x77, 0xC6, 0xC2),
     },
     // 紫。
     AccentPreset {
         id: "purple",
         label_en: "Purple",
         label_zh: "紫",
-        light: RgbColor::new(0x87, 0x64, 0xB8),
-        dark: RgbColor::new(0xB1, 0x99, 0xD9),
+        light: RgbColor::new(0x69, 0x52, 0x8F),
+        dark: RgbColor::new(0xB3, 0xA1, 0xD8),
     },
     // 绿。
     AccentPreset {
         id: "green",
         label_en: "Green",
         label_zh: "绿",
-        light: RgbColor::new(0x10, 0x7C, 0x10),
-        dark: RgbColor::new(0x6C, 0xCB, 0x5F),
+        light: RgbColor::new(0x2E, 0x6B, 0x50),
+        dark: RgbColor::new(0x84, 0xC9, 0xA6),
     },
     // 橙。
     AccentPreset {
         id: "orange",
         label_en: "Orange",
         label_zh: "橙",
-        light: RgbColor::new(0xCA, 0x50, 0x10),
-        dark: RgbColor::new(0xF4, 0xA0, 0x6A),
+        light: RgbColor::new(0x95, 0x55, 0x20),
+        dark: RgbColor::new(0xE1, 0xA7, 0x78),
     },
     // 洋红。
     AccentPreset {
         id: "magenta",
         label_en: "Magenta",
         label_zh: "洋红",
-        light: RgbColor::new(0xC2, 0x39, 0xB3),
-        dark: RgbColor::new(0xE3, 0x8F, 0xE0),
+        light: RgbColor::new(0x88, 0x46, 0x6D),
+        dark: RgbColor::new(0xD9, 0xA1, 0xC5),
     },
 ];
 
@@ -333,8 +333,8 @@ mod tests {
 
     #[test]
     fn rgb_color_to_hex_uses_lowercase() {
-        assert_eq!(RgbColor::new(0x00, 0x5F, 0xB8).to_hex(), "#005fb8");
-        assert_eq!(RgbColor::new(0x60, 0xCD, 0xFF).to_hex(), "#60cdff");
+        assert_eq!(RgbColor::new(0x2E, 0x5D, 0x80).to_hex(), "#2e5d80");
+        assert_eq!(RgbColor::new(0x93, 0xB9, 0xE0).to_hex(), "#93b9e0");
         assert_eq!(RgbColor::new(0x00, 0x00, 0x00).to_hex(), "#000000");
     }
 
@@ -345,45 +345,45 @@ mod tests {
         let expected = [
             (
                 "blue",
-                "Windows Blue",
-                "Windows 蓝",
-                RgbColor::new(0x00, 0x5F, 0xB8),
-                RgbColor::new(0x60, 0xCD, 0xFF),
+                "Mist Blue",
+                "雾蓝",
+                RgbColor::new(0x2E, 0x5D, 0x80),
+                RgbColor::new(0x93, 0xB9, 0xE0),
             ),
             (
                 "teal",
                 "Teal",
                 "青",
-                RgbColor::new(0x03, 0x83, 0x87),
-                RgbColor::new(0x4C, 0xC2, 0xC4),
+                RgbColor::new(0x1F, 0x6F, 0x6D),
+                RgbColor::new(0x77, 0xC6, 0xC2),
             ),
             (
                 "purple",
                 "Purple",
                 "紫",
-                RgbColor::new(0x87, 0x64, 0xB8),
-                RgbColor::new(0xB1, 0x99, 0xD9),
+                RgbColor::new(0x69, 0x52, 0x8F),
+                RgbColor::new(0xB3, 0xA1, 0xD8),
             ),
             (
                 "green",
                 "Green",
                 "绿",
-                RgbColor::new(0x10, 0x7C, 0x10),
-                RgbColor::new(0x6C, 0xCB, 0x5F),
+                RgbColor::new(0x2E, 0x6B, 0x50),
+                RgbColor::new(0x84, 0xC9, 0xA6),
             ),
             (
                 "orange",
                 "Orange",
                 "橙",
-                RgbColor::new(0xCA, 0x50, 0x10),
-                RgbColor::new(0xF4, 0xA0, 0x6A),
+                RgbColor::new(0x95, 0x55, 0x20),
+                RgbColor::new(0xE1, 0xA7, 0x78),
             ),
             (
                 "magenta",
                 "Magenta",
                 "洋红",
-                RgbColor::new(0xC2, 0x39, 0xB3),
-                RgbColor::new(0xE3, 0x8F, 0xE0),
+                RgbColor::new(0x88, 0x46, 0x6D),
+                RgbColor::new(0xD9, 0xA1, 0xC5),
             ),
         ];
 
@@ -431,10 +431,10 @@ mod tests {
     fn resolve_accent_blue_matches_derived_rules() {
         let accent = resolve_accent("blue");
 
-        assert_eq!(accent.light, RgbColor::new(0x00, 0x5F, 0xB8));
-        assert_eq!(accent.dark, RgbColor::new(0x60, 0xCD, 0xFF));
+        assert_eq!(accent.light, RgbColor::new(0x2E, 0x5D, 0x80));
+        assert_eq!(accent.dark, RgbColor::new(0x93, 0xB9, 0xE0));
 
-        // 深色基色 #60CDFF 亮度 > 0.45 → 黑字；浅色基色 → 白字。
+        // 深色基色 #93B9E0 亮度 > 0.45 → 黑字；浅色基色 → 白字。
         assert!(accent.dark.relative_luminance() > 0.45);
         assert!(accent.light.relative_luminance() < 0.45);
         assert_eq!(accent.text_dark, BLACK);
@@ -447,12 +447,12 @@ mod tests {
         assert!(accent.pressed_dark.relative_luminance() < accent.dark.relative_luminance());
 
         // 锁定取整后的派生值。
-        assert_eq!(accent.hover_light.to_hex(), "#1f72c1");
-        assert_eq!(accent.pressed_light.to_hex(), "#0054a2");
-        assert_eq!(accent.hover_dark.to_hex(), "#73d3ff");
-        assert_eq!(accent.pressed_dark.to_hex(), "#54b4e0");
-        assert_eq!(accent.soft_light.to_hex(), "#2777c1");
-        assert_eq!(accent.soft_dark.to_hex(), "#56b1db");
+        assert_eq!(accent.hover_light.to_hex(), "#47708f");
+        assert_eq!(accent.pressed_light.to_hex(), "#285271");
+        assert_eq!(accent.hover_dark.to_hex(), "#a0c1e4");
+        assert_eq!(accent.pressed_dark.to_hex(), "#81a3c5");
+        assert_eq!(accent.soft_light.to_hex(), "#4e7592");
+        assert_eq!(accent.soft_dark.to_hex(), "#81a1c1");
 
         // soft = 基色与窗口底色 16% 混合。
         assert_eq!(

@@ -25,8 +25,13 @@
 //! Enter never confirms: only an explicit click on the destructive button
 //! confirms. Esc, the scrim, and Cancel cancel. No text-typing confirmation.
 
-use gpui::{div, prelude::*, px, Div, MouseButton, Role, SharedString, Stateful, Toggled};
+use gpui::{
+    div, prelude::*, px, Div, FontWeight, MouseButton, Role, SharedString, Stateful, Toggled,
+};
 
+use super::accessibility;
+use super::dialog_style;
+use super::settings_style;
 use super::shell::{DestructiveConfirmFocus, ShellView};
 use super::state::{ShellAction, ShellState};
 use super::theme::Theme;
@@ -187,6 +192,74 @@ pub fn close_window_message(prompt: &WindowClosePrompt) -> String {
     }
 }
 
+/// Restrained Ink & Paper group for the Host-projected quit consequences:
+/// `control_bg` surface + hairline border + 8 px radius, one muted-dot row per
+/// consequence plus the optional note. Only grouped details use this surface;
+/// it is not a decorative pill.
+fn quit_consequences(details: &[String], note: &str, theme: &Theme) -> Option<Div> {
+    let has_note = !note.trim().is_empty();
+    if details.is_empty() && !has_note {
+        return None;
+    }
+    let mut group = div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.control_bg)
+        .px(px(14.0))
+        .py(px(12.0));
+    if !details.is_empty() {
+        let mut list = div().flex().flex_col().gap_1().w_full().min_w_0();
+        for line in details {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(6.0))
+                            .size(px(4.0))
+                            .rounded_full()
+                            .bg(theme.text_muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(consequence_bullet_display(line))),
+                    ),
+            );
+        }
+        group = group.child(list);
+    }
+    if has_note {
+        group = group.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(consequence_note_display(note))),
+        );
+    }
+    Some(group)
+}
+
 impl ShellView {
     /// Show the Shell-local last-window quit confirmation. Called by the binary
     /// when the Host answered `request_close_window` with `confirm_quit` (the
@@ -227,7 +300,9 @@ impl ShellView {
         let title = close_window_title(&prompt);
         let message = close_window_message(&prompt);
         // Stage E / E6 (task-86): native confirmation window renders full-bleed
-        // (the OS titlebar carries the title; no scrim/card around the content).
+        // (the OS titlebar is the only window chrome; the content uses the
+        // shared 22 px page header, 28 px body inset and 56 px footer instead of
+        // an inner card).
         let embedded = self.tool_kind.is_some();
         // Stage D / S1: the non-last-window confirmation carries a real
         // "Don't ask again" checkbox. Its view-local value is seeded unchecked
@@ -248,108 +323,36 @@ impl ShellView {
         };
         let cancel_action_for_scrim = cancel_action.clone();
 
-        let mut card = div()
-            .id("window-close-confirm")
-            .role(Role::Dialog)
-            .aria_label(title)
-            .occlude()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .max_w_full()
-            .p_4()
-            .when(embedded, |el| {
-                el.w_full()
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .p_6()
-                    .bg(theme.window_bg)
-                    .rounded(px(0.0))
-                    .border_0()
-                    .shadow_none()
-            })
-            .when(!embedded, |el| {
-                el.w(px(460.0))
-                    .rounded_lg()
-                    .bg(theme.overlay_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
-            })
-            // Clicks inside the card must not count as a scrim click (cancel).
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .when(!embedded, |el| {
-                el.child(
-                    div()
-                        .text_size(px(15.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(title),
-                )
-            })
-            .child(
-                div()
-                    .text_size(px(14.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.critical)
-                    .child(SharedString::from(message)),
-            );
-
+        // The body is shared by the native full-bleed page and the in-shell
+        // modal card: one 13 px consequence sentence, followed (for quit) by
+        // the Host-projected consequence group.
+        let mut content = div().flex().flex_col().gap_3().w_full().min_w_0().child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(13.0))
+                .text_color(theme.text_secondary)
+                .child(SharedString::from(message)),
+        );
         // Quit consequences projected by the Host (bullets + note). For the
         // per-window close confirmation the Host projects no window-specific
         // bullets, so only the count sentence above is shown.
         if prompt.kind == WindowClosePromptKind::QuitApp {
-            if !self.state.flags.quit_confirm_details.is_empty() {
-                let mut list = div().flex().flex_col().gap_1();
-                for line in &self.state.flags.quit_confirm_details {
-                    list = list.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap_2()
-                            .child(div().flex_none().text_color(theme.critical).child("•"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(theme.text_primary)
-                                    .child(SharedString::from(consequence_bullet_display(line))),
-                            ),
-                    );
-                }
-                card = card.child(list);
-            }
-            if !self.state.flags.quit_confirm_note_text.is_empty() {
-                card = card.child(div().text_xs().text_color(theme.text_muted).child(
-                    SharedString::from(consequence_note_display(
-                        &self.state.flags.quit_confirm_note_text,
-                    )),
-                ));
+            if let Some(group) = quit_consequences(
+                &self.state.flags.quit_confirm_details,
+                &self.state.flags.quit_confirm_note_text,
+                theme,
+            ) {
+                content = content.child(group);
             }
         }
 
-        let mut footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none();
-        if prompt.kind == WindowClosePromptKind::CloseWindow {
-            footer = footer.child(
+        // "Don't ask again" checkbox: 16 px accent checkbox, whole row toggles
+        // the local value through the same action. Laid out in the footer on
+        // the native page and above the action row on the in-shell card.
+        let checkbox = if prompt.kind == WindowClosePromptKind::CloseWindow {
+            Some(
                 div()
                     .id("window-close-confirm-dont-ask")
                     .role(Role::CheckBox)
@@ -378,63 +381,186 @@ impl ShellView {
                     .child(
                         div()
                             .flex_none()
-                            .size(px(14.0))
-                            .rounded_sm()
+                            .size(px(16.0))
+                            .rounded(px(4.0))
                             .border_1()
                             .border_color(if dont_ask {
                                 theme.accent
                             } else {
-                                theme.text_muted
+                                theme.input_border
                             })
                             .bg(if dont_ask {
                                 theme.accent
                             } else {
-                                theme.overlay_bg
+                                theme.input_bg
                             })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(10.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.accent_text)
                             .child(if dont_ask { "✓" } else { "" }),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .flex_none()
+                            .text_size(px(12.5))
                             .text_color(theme.text_secondary)
                             .child(crate::view::i18n::t("Don't ask again")),
                     ),
-            );
-        }
+            )
+        } else {
+            None
+        };
+
+        // Shared 30 px footer buttons: Cancel stays the default focus; the
+        // destructive confirm keeps its critical/danger tone (never auto-run by
+        // Enter). Tooltips mirror the visible label as before.
         let focus = self.window_close_focus;
-        let footer = footer
-            .child(div().flex_1())
-            .child(Self::focus_ring_wrap(
-                Self::secondary_button(
-                    "window-close-confirm-cancel",
-                    "Cancel",
-                    theme,
-                    cx,
-                    cancel_action,
-                ),
+        let cancel_label = crate::view::i18n::t("Cancel");
+        let cancel_button = accessibility::with_tooltip(
+            settings_style::form_button(
+                SharedString::from("window-close-confirm-cancel"),
+                cancel_label,
+                cancel_label,
+                settings_style::FormButtonTone::Secondary,
                 focus == DestructiveConfirmFocus::Cancel,
+                true,
                 theme,
-            ))
-            .child(Self::focus_ring_wrap(
-                Self::critical_button(
-                    "window-close-confirm-accept",
-                    match prompt.kind {
-                        WindowClosePromptKind::CloseWindow => "Close",
-                        WindowClosePromptKind::QuitApp => "Quit",
-                    },
-                    theme,
-                    cx,
-                    confirm_action,
-                ),
+                cx,
+                move |this, window, cx| {
+                    this.dispatch(cancel_action.clone(), window, cx);
+                },
+            ),
+            SharedString::from(cancel_label),
+            theme,
+        );
+        let confirm_label = crate::view::i18n::t(match prompt.kind {
+            WindowClosePromptKind::CloseWindow => "Close",
+            WindowClosePromptKind::QuitApp => "Quit",
+        });
+        let confirm_button = accessibility::with_tooltip(
+            settings_style::form_button(
+                SharedString::from("window-close-confirm-accept"),
+                confirm_label,
+                confirm_label,
+                settings_style::FormButtonTone::Danger,
                 focus == DestructiveConfirmFocus::Confirm,
+                true,
                 theme,
-            ));
-        card = card.child(footer);
+                cx,
+                move |this, window, cx| {
+                    this.dispatch(confirm_action.clone(), window, cx);
+                },
+            ),
+            SharedString::from(confirm_label),
+            theme,
+        );
+
+        let card = if embedded {
+            // Native confirmation window: full-bleed page with the shared
+            // 22 px header, 28 px body inset and 56 px footer (the OS titlebar
+            // is the only window chrome; no inner card/×).
+            let mut footer = settings_style::form_footer(theme);
+            footer = match checkbox {
+                Some(checkbox) => footer.child(checkbox),
+                None => footer.child(div()),
+            };
+            let footer = footer.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_none()
+                    .child(cancel_button)
+                    .child(confirm_button),
+            );
+            div()
+                .id("window-close-confirm")
+                .role(Role::Dialog)
+                .aria_label(title)
+                .occlude()
+                .flex()
+                .flex_col()
+                .w_full()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme.window_bg)
+                .overflow_hidden()
+                // Clicks inside the card must not count as a scrim click (cancel).
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .child(settings_style::form_page_header(title, "", theme))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(settings_style::FORM_PAGE_PAD_X))
+                        .pb(px(12.0))
+                        .id("window-close-confirm-body")
+                        .overflow_y_scroll()
+                        .child(content),
+                )
+                .child(footer)
+        } else {
+            // In-shell fallback: shared 12 px modal card, 34 px critical badge
+            // + 19 px title, 24 px padding, shared modal actions.
+            let mut card = dialog_style::modal_card(theme)
+                .id("window-close-confirm")
+                .role(Role::Dialog)
+                .aria_label(title)
+                .occlude()
+                .w(px(460.0))
+                .max_w_full()
+                .gap(px(16.0))
+                .p(px(dialog_style::DIALOG_PAD))
+                // Clicks inside the card must not count as a scrim click (cancel).
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .child(dialog_style::dialog_header(
+                    "warning",
+                    dialog_style::DialogBadgeTone::Critical,
+                    title,
+                    "",
+                    theme,
+                ))
+                .child(content);
+            if let Some(checkbox) = checkbox {
+                card = card.child(checkbox);
+            }
+            card.child(
+                dialog_style::modal_actions()
+                    .child(cancel_button)
+                    .child(confirm_button),
+            )
+        };
 
         let root = div()
             .id("window-close-confirm-scrim")
@@ -564,6 +690,35 @@ mod tests {
         let quit = window_close_prompt(&state_with_window_confirm(false, 0), Some(2))
             .expect("last-window quit prompt");
         assert_eq!(quit.kind, WindowClosePromptKind::QuitApp);
+    }
+
+    #[test]
+    fn close_and_quit_confirmations_share_the_ink_paper_vocabulary() {
+        // Both presentations use the shared form/dialog vocabulary: native
+        // full-bleed 22 px header + 56 px footer + 30 px buttons; in-shell
+        // 12 px modal card + 19 px critical header + modal actions. The
+        // existing ids stay addressable for tests/assistive tech.
+        let source = include_str!("window_manager.rs");
+        let ui = &source[..source.find("#[cfg(test)]").expect("test module")];
+        for call in [
+            "settings_style::form_page_header(",
+            "settings_style::form_footer(",
+            "settings_style::form_button(",
+            "dialog_style::modal_card(",
+            "dialog_style::dialog_header(",
+            "dialog_style::modal_actions()",
+        ] {
+            assert!(ui.contains(call), "missing shared vocabulary `{call}`");
+        }
+        for id in [
+            "window-close-confirm",
+            "window-close-confirm-cancel",
+            "window-close-confirm-accept",
+            "window-close-confirm-dont-ask",
+            "window-close-confirm-scrim",
+        ] {
+            assert!(ui.contains(id), "missing id `{id}`");
+        }
     }
 }
 

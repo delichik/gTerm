@@ -159,7 +159,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     anchored, deferred, div, img, point, prelude::*, px, AnyElement, Bounds, ClipboardItem,
     Context, Div, FontWeight, KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions, Pixels,
-    Rgba, Role, ScrollHandle, SharedString, Stateful, Toggled, Window,
+    Rgba, Role, ScrollHandle, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::projection::ThemePreviewFrame;
 use yshell_gpui_wire::ShellProjection;
@@ -171,6 +171,7 @@ use super::i18n;
 use super::icons;
 use super::language;
 use super::motion;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -636,9 +637,9 @@ fn settings_tr(en: &'static str) -> &'static str {
 // Tabs
 // ---------------------------------------------------------------------------
 
-/// Left-navigation sections of the Settings dialog, in display order (the
-/// historical Slint order: General, Appearance, Terminal, Security, MCP,
-/// Advanced, SFTP). Plugin management lives in its own Tools window.
+/// Left-navigation sections of the Settings dialog, grouped as Application
+/// (General, Appearance, Terminal, SFTP), Access (Security, MCP) and System
+/// (Advanced). Plugin management lives in its own Tools window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
@@ -657,10 +658,10 @@ impl SettingsTab {
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Terminal,
+        SettingsTab::Sftp,
         SettingsTab::Security,
         SettingsTab::Mcp,
         SettingsTab::Advanced,
-        SettingsTab::Sftp,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -688,18 +689,28 @@ impl SettingsTab {
         }
     }
 
+    /// Navigation group label shown above a cluster of items.
+    pub const fn group(self) -> &'static str {
+        match self {
+            SettingsTab::General
+            | SettingsTab::Appearance
+            | SettingsTab::Terminal
+            | SettingsTab::Sftp => "Application",
+            SettingsTab::Security | SettingsTab::Mcp => "Access",
+            SettingsTab::Advanced => "System",
+        }
+    }
+
     /// One-line subtitle under the section heading.
     pub const fn description(self) -> &'static str {
         match self {
-            SettingsTab::General => "Confirmation prompts, diagnostics and language.",
-            SettingsTab::Appearance => "App theme, accent colour and terminal typography.",
-            SettingsTab::Terminal => "Selection, mouse, paste and scrollback behaviour.",
-            SettingsTab::Security => "Master password actions and stored security items.",
-            SettingsTab::Mcp => {
-                "Local MCP endpoint and AI permissions. Changes persist immediately."
-            }
-            SettingsTab::Advanced => "Debug logging and runtime paths.",
-            SettingsTab::Sftp => "Defaults applied to new SFTP tabs.",
+            SettingsTab::General => "Confirmations, language and startup.",
+            SettingsTab::Appearance => "Theme, accent colour and terminal typography.",
+            SettingsTab::Terminal => "Mouse, paste and scrollback.",
+            SettingsTab::Security => "Master password and stored items.",
+            SettingsTab::Mcp => "Local endpoint and AI permissions. Changes apply immediately.",
+            SettingsTab::Advanced => "Logging status and diagnostic paths.",
+            SettingsTab::Sftp => "Defaults for SFTP tabs.",
         }
     }
 
@@ -708,24 +719,24 @@ impl SettingsTab {
         match self {
             SettingsTab::General => SettingsTab::Appearance,
             SettingsTab::Appearance => SettingsTab::Terminal,
-            SettingsTab::Terminal => SettingsTab::Security,
+            SettingsTab::Terminal => SettingsTab::Sftp,
+            SettingsTab::Sftp => SettingsTab::Security,
             SettingsTab::Security => SettingsTab::Mcp,
             SettingsTab::Mcp => SettingsTab::Advanced,
-            SettingsTab::Advanced => SettingsTab::Sftp,
-            SettingsTab::Sftp => SettingsTab::General,
+            SettingsTab::Advanced => SettingsTab::General,
         }
     }
 
     /// Previous tab, wrapping at the start.
     pub const fn previous(self) -> Self {
         match self {
-            SettingsTab::General => SettingsTab::Sftp,
+            SettingsTab::General => SettingsTab::Advanced,
             SettingsTab::Appearance => SettingsTab::General,
             SettingsTab::Terminal => SettingsTab::Appearance,
-            SettingsTab::Security => SettingsTab::Terminal,
+            SettingsTab::Sftp => SettingsTab::Terminal,
+            SettingsTab::Security => SettingsTab::Sftp,
             SettingsTab::Mcp => SettingsTab::Security,
             SettingsTab::Advanced => SettingsTab::Mcp,
-            SettingsTab::Sftp => SettingsTab::Advanced,
         }
     }
 }
@@ -5307,117 +5318,51 @@ impl ShellView {
         let open_serial = self.settings_dialog.open_serial;
 
         // --- Left navigation -------------------------------------------------
-        let mut nav = div()
+        let mut nav = settings_style::form_nav_rail(theme)
             .id("settings-nav")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(188.0))
-            .h_full()
-            .bg(theme.window_bg)
-            .border_r_1()
-            .border_color(theme.border)
-            .p_3()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .pt_1()
-                    .pb_3()
-                    .child(icons::icon(
-                        "settings",
-                        icons::ICON_MD,
-                        theme.text_secondary,
-                    ))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(settings_tr("Settings")),
-                    ),
-            );
-
+            .child(settings_style::form_nav_header(
+                settings_tr("Settings"),
+                "settings",
+                theme,
+            ));
+        let mut current_group = "";
         for tab in SettingsTab::ALL {
-            let selected = tab == active;
-            let icon_color = if selected {
-                theme.accent
-            } else {
-                theme.text_secondary
-            };
-            let item = div()
-                .id(SharedString::from(format!(
-                    "settings-nav-{}",
-                    tab.label().to_ascii_lowercase()
-                )))
-                .role(Role::ListItem)
-                .aria_label(settings_tr(tab.label()))
-                .aria_selected(selected)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .flex_none()
-                .h(px(30.0))
-                .px_2()
-                .rounded_md()
-                .cursor_pointer()
-                .text_size(px(13.0))
-                .text_color(if selected {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .when(selected, |el| el.bg(theme.accent_soft))
-                .hover(|style| {
-                    style
-                        .bg(if selected {
-                            theme.accent_soft
-                        } else {
-                            theme.hover_bg
-                        })
-                        .text_color(theme.text_primary)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.settings_dialog.select_tab(tab);
-                        cx.notify();
-                    }),
-                )
-                .child(icons::icon(tab.icon(), icons::ICON_SM, icon_color))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(settings_tr(tab.label())),
-                );
+            if current_group != tab.group() {
+                current_group = tab.group();
+                nav = nav.child(settings_style::form_nav_group_label(
+                    // `settings_tr("System")` is the theme-mode option
+                    // ("Follow system"); the catalog's neutral group label is
+                    // what the navigation needs here.
+                    i18n::t(current_group),
+                    theme,
+                ));
+            }
+            let item = settings_style::form_nav_item(
+                SharedString::from(format!("settings-nav-{}", tab.label().to_ascii_lowercase())),
+                settings_tr(tab.label()),
+                tab.icon(),
+                tab == active,
+                true,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.settings_dialog.select_tab(tab);
+                    cx.notify();
+                }),
+            );
             nav = nav.child(item);
         }
         nav = nav.child(div().flex_1());
 
         // --- Right content ---------------------------------------------------
-        let header = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(settings_tr(active.label())),
-            );
+        let header = settings_style::form_page_header(
+            settings_tr(active.label()),
+            settings_tr(active.description()),
+            theme,
+        );
 
         let page = match active {
             SettingsTab::General => {
@@ -5434,17 +5379,7 @@ impl ShellView {
             SettingsTab::Advanced => Self::settings_advanced_page(theme, &view),
             SettingsTab::Sftp => Self::settings_sftp_page(theme, &view, &self.settings_dialog, cx),
         };
-        let body = div()
-            .id("settings-body")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .px_5()
-            .pb_4()
-            .overflow_y_scroll()
-            .child(page);
+        let body = settings_style::form_content_body("settings-body").child(page);
 
         // --- Footer ----------------------------------------------------------
         let mut footer_left = div().flex().flex_row().items_center().flex_1().min_w_0();
@@ -5460,11 +5395,11 @@ impl ShellView {
                 div()
                     .text_xs()
                     .text_color(theme.critical)
-                    .child(settings_tr("Fix the highlighted number before saving.")),
+                    .child(settings_tr("Fix the highlighted field, then save.")),
             );
         } else if save_failed {
             footer_left = footer_left.child(div().text_xs().text_color(theme.critical).child(
-                settings_tr("Save did not complete. Review the section status and try again."),
+                settings_tr("Save failed. Check the settings and try again."),
             ));
         }
         let save_label = if save_pending {
@@ -5472,50 +5407,38 @@ impl ShellView {
         } else {
             settings_tr("Save")
         };
-        let footer = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(footer_left)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .child(settings_button(
-                        SharedString::from("settings-close-button"),
-                        settings_tr("Close"),
-                        false,
-                        Some(SettingsFocus::Close),
-                        focus,
-                        theme,
-                        cx,
-                        |this, window, cx| {
-                            this.apply_settings_edit(SettingsEdit::CloseSettings, window, cx);
-                        },
-                    ))
-                    .child(settings_button(
-                        SharedString::from("settings-save-button"),
-                        save_label,
-                        true,
-                        Some(SettingsFocus::Save),
-                        focus,
-                        theme,
-                        cx,
-                        |this, window, cx| {
-                            this.apply_settings_edit(SettingsEdit::SaveAll, window, cx);
-                        },
-                    )),
-            );
+        let footer = settings_style::form_footer(theme).child(footer_left).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_none()
+                .child(settings_button(
+                    SharedString::from("settings-close-button"),
+                    settings_tr("Close"),
+                    false,
+                    Some(SettingsFocus::Close),
+                    focus,
+                    theme,
+                    cx,
+                    |this, window, cx| {
+                        this.apply_settings_edit(SettingsEdit::CloseSettings, window, cx);
+                    },
+                ))
+                .child(settings_button(
+                    SharedString::from("settings-save-button"),
+                    save_label,
+                    true,
+                    Some(SettingsFocus::Save),
+                    focus,
+                    theme,
+                    cx,
+                    |this, window, cx| {
+                        this.apply_settings_edit(SettingsEdit::SaveAll, window, cx);
+                    },
+                )),
+        );
 
         let content = div()
             .id("settings-content")
@@ -5992,42 +5915,11 @@ impl ShellView {
 // ---------------------------------------------------------------------------
 
 fn settings_group(theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.surface_bg)
-        .overflow_hidden()
+    settings_style::group(theme)
 }
 
 fn settings_divider(theme: &Theme) -> Div {
-    div().flex_none().h(px(1.0)).w_full().bg(theme.border)
-}
-
-fn switch_control(theme: &Theme, on: bool) -> Div {
-    div()
-        .flex_none()
-        .w(px(32.0))
-        .h(px(18.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(if on { theme.accent } else { theme.control_bg })
-        .border_1()
-        .border_color(if on { theme.accent } else { theme.border })
-        .flex()
-        .flex_row()
-        .items_center()
-        .when(on, |el| el.justify_end())
-        .when(!on, |el| el.justify_start())
-        .child(div().size(px(12.0)).rounded_full().bg(if on {
-            theme.accent_text
-        } else {
-            theme.text_muted
-        }))
+    settings_style::divider(theme)
 }
 
 /// Shared row shell for every Settings choice control: the Settings config
@@ -6043,13 +5935,14 @@ fn settings_choice_layout(
     let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
         div()
             .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_primary)
             .child(settings_tr(title)),
     );
     if !description.is_empty() {
         label = label.child(
             div()
-                .text_xs()
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(settings_tr(description)),
         );
@@ -6061,7 +5954,7 @@ fn settings_choice_layout(
         .justify_between()
         .gap_4()
         .flex_none()
-        .px_3()
+        .px(px(16.0))
         .py_2p5()
         .child(label)
         .child(control);
@@ -6076,13 +5969,14 @@ fn settings_readonly_row(title: &'static str, value: &str, note: &str, theme: &T
     let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
         div()
             .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_primary)
             .child(settings_tr(title)),
     );
     if !note.trim().is_empty() {
         label = label.child(
             div()
-                .text_xs()
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(SharedString::from(note.to_owned())),
         );
@@ -6094,7 +5988,7 @@ fn settings_readonly_row(title: &'static str, value: &str, note: &str, theme: &T
         .justify_between()
         .gap_4()
         .flex_none()
-        .px_3()
+        .px(px(16.0))
         .py_2p5()
         .child(label)
         .child(
@@ -6164,62 +6058,33 @@ fn settings_button_toned(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let label = settings_tr(label);
-    let aria_label = settings_tr(aria_label);
+    let label = SharedString::from(settings_tr(label));
+    let aria_label = SharedString::from(settings_tr(aria_label));
     let focused = match stop {
         Some(stop) => focus == Some(stop),
         None => false,
     };
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                if let Some(stop) = stop {
-                    this.settings_dialog.set_settings_focus(Some(stop));
-                }
-                on_click(this, window, cx);
-            }),
-        )
-        .child(label);
-    let toned = match tone {
-        SettingsButtonTone::Primary => base
-            .bg(theme.accent)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover)),
-        SettingsButtonTone::Secondary => base
-            .bg(theme.control_bg)
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            }),
-        SettingsButtonTone::Danger => base
-            .bg(theme.critical.opacity(0.12))
-            .border_1()
-            .border_color(theme.critical.opacity(0.45))
-            .text_color(theme.critical)
-            .hover(|style| style.bg(theme.critical.opacity(0.2))),
+    let shared_tone = match tone {
+        SettingsButtonTone::Primary => settings_style::FormButtonTone::Primary,
+        SettingsButtonTone::Secondary => settings_style::FormButtonTone::Secondary,
+        SettingsButtonTone::Danger => settings_style::FormButtonTone::Danger,
     };
-    if focused {
-        toned.border_1().border_color(theme.focus_ring)
-    } else {
-        toned
-    }
+    settings_style::form_button(
+        id,
+        label,
+        aria_label,
+        shared_tone,
+        focused,
+        true,
+        theme,
+        cx,
+        move |this, window, cx| {
+            if let Some(stop) = stop {
+                this.settings_dialog.set_settings_focus(Some(stop));
+            }
+            on_click(this, window, cx);
+        },
+    )
 }
 
 /// Compact secondary action button for inline Appearance rows (Browse… / Clear).
@@ -6243,13 +6108,14 @@ fn settings_small_button(
         .id(id)
         .role(Role::Button)
         .aria_label(settings_tr(aria_label))
+        .aria_disabled(!enabled)
         .h(px(26.0))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .px_2p5()
-        .rounded_md()
+        .px(px(10.0))
+        .rounded(px(settings_style::FORM_RADIUS))
         .border_1()
         .border_color(if focused {
             theme.focus_ring
@@ -6257,7 +6123,7 @@ fn settings_small_button(
             theme.border
         })
         .bg(theme.control_bg)
-        .text_xs()
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .child(text);
     if enabled {
@@ -6277,8 +6143,8 @@ fn settings_small_button(
                 }),
             )
     } else {
-        base.text_color(theme.text_secondary)
-            .opacity(0.5)
+        base.text_color(theme.text_disabled)
+            .border_color(theme.border)
             .cursor_not_allowed()
     }
 }
@@ -6318,10 +6184,10 @@ fn settings_input_field(
         .gap_1()
         .flex_none()
         .w(px(width))
-        .min_h(px(30.0))
-        .px_2p5()
+        .min_h(px(settings_style::FORM_CONTROL_H))
+        .px(px(10.0))
         .py_1()
-        .rounded_md()
+        .rounded(px(settings_style::FORM_RADIUS))
         .bg(theme.input_bg)
         .border_1()
         .border_color(if active {
@@ -6369,7 +6235,7 @@ fn settings_input_field(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child(settings_tr(placeholder)),
         );
@@ -6380,7 +6246,7 @@ fn settings_input_field(
         el = el.child(super::ime_preedit::field_row(
             display,
             caret,
-            14.0,
+            13.0,
             theme.text_primary,
             theme.accent,
             Rgba {
@@ -6394,7 +6260,7 @@ fn settings_input_field(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(display.to_owned())),
         );
@@ -6429,50 +6295,22 @@ impl ShellView {
         cx: &mut Context<ShellView>,
         on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
     ) -> Stateful<Div> {
-        let mut row = div()
-            .id(id)
-            .role(Role::Switch)
-            .aria_label(settings_tr(title))
-            .aria_toggled(if on { Toggled::True } else { Toggled::False })
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .flex_none()
-            .px_3()
-            .py_2p5()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.hover_bg))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.settings_dialog.set_settings_focus(Some(stop));
-                    on_click(this, window, cx);
-                }),
-            );
-        if focus == Some(stop) {
-            row = row.border_1().border_color(theme.focus_ring);
-        }
-        row.child({
-            let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(theme.text_primary)
-                    .child(settings_tr(title)),
-            );
-            if !description.is_empty() {
-                label = label.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(settings_tr(description)),
-                );
-            }
-            label
-        })
-        .child(switch_control(theme, on))
+        let click: settings_style::StyleClick = Rc::new(move |this, window, cx| {
+            this.settings_dialog.set_settings_focus(Some(stop));
+            on_click(this, window, cx);
+        });
+        settings_style::toggle_row(
+            SharedString::from(id),
+            SharedString::from(settings_tr(title)),
+            settings_tr(title),
+            settings_tr(description),
+            on,
+            focus == Some(stop),
+            true,
+            theme,
+            cx,
+            click,
+        )
     }
 
     /// Row with a title/description on the left and a dropdown select on the
@@ -6500,29 +6338,13 @@ impl ShellView {
             .map(|(label, _)| label.clone())
             .unwrap_or_else(|| settings_tr("Not set").to_owned());
         let options_for_click = options.clone();
-        let trigger = div()
+        let trigger = settings_style::form_control_surface(theme, focused || menu_open)
             .id(SharedString::from(format!("{id}-trigger")))
             .role(Role::ComboBox)
             .aria_label(SharedString::from(settings_tr(title)))
             .aria_value(SharedString::from(selected_label.clone()))
             .aria_expanded(menu_open)
-            .flex()
-            .flex_row()
-            .items_center()
             .justify_between()
-            .gap_2()
-            .w_full()
-            .min_w_0()
-            .h(px(30.0))
-            .px_2p5()
-            .rounded_md()
-            .border_1()
-            .border_color(if focused || menu_open {
-                theme.focus_ring
-            } else {
-                theme.input_border
-            })
-            .bg(theme.input_bg)
             .cursor_pointer()
             .hover(|style| style.border_color(theme.focus_ring))
             .on_mouse_down(
@@ -6583,30 +6405,7 @@ impl ShellView {
         cx: &mut Context<ShellView>,
         on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
     ) -> Div {
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .flex_none()
-            .px_3()
-            .py_2p5();
-        let mut label = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
-            div()
-                .text_size(px(13.0))
-                .text_color(theme.text_primary)
-                .child(settings_tr(title)),
-        );
-        if !description.is_empty() {
-            label = label.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(settings_tr(description)),
-            );
-        }
-        row = row.child(label).child(settings_button(
+        let button = settings_button(
             SharedString::from(format!("{id}-button")),
             settings_tr(button_label),
             false,
@@ -6615,8 +6414,8 @@ impl ShellView {
             theme,
             cx,
             on_click,
-        ));
-        row
+        );
+        settings_choice_layout(title, description, button, focus == Some(stop), theme)
     }
 
     /// Terminal font-family selector for Settings → Appearance.
@@ -6651,7 +6450,7 @@ impl ShellView {
             .justify_between()
             .gap_4()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -6663,17 +6462,16 @@ impl ShellView {
                     .child(
                         div()
                             .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .child(settings_tr("Font family")),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .whitespace_normal()
-                            .child(settings_tr(
-                                "Search presets or browse for a .ttf or .otf file.",
-                            )),
+                            .child(settings_tr("Search presets or browse for a font file.")),
                     ),
             );
 
@@ -6735,29 +6533,13 @@ impl ShellView {
         let options_for_open = view.font_options.clone();
         let selected_index = view.font_index;
         let current_for_trigger = current_display.clone();
-        let trigger = div()
+        let trigger = settings_style::form_control_surface(theme, font_focused || font_menu_open)
             .id("settings-font-family-trigger")
             .role(Role::ComboBox)
             .aria_label(SharedString::from(aria_label))
             .aria_value(SharedString::from(current_display))
             .aria_expanded(font_menu_open)
-            .flex()
-            .flex_row()
-            .items_center()
             .justify_between()
-            .gap_2()
-            .w_full()
-            .min_w_0()
-            .h(px(30.0))
-            .px_2p5()
-            .rounded_md()
-            .border_1()
-            .border_color(if font_focused || font_menu_open {
-                theme.focus_ring
-            } else {
-                theme.input_border
-            })
-            .bg(theme.input_bg)
             .cursor_pointer()
             .hover(|style| style.border_color(theme.focus_ring))
             .on_mouse_down(
@@ -7275,10 +7057,10 @@ impl ShellView {
             .gap_1()
             .flex_none()
             .w(px(SETTINGS_NUMBER_INPUT_WIDTH))
-            .min_h(px(30.0))
-            .px_2p5()
+            .min_h(px(settings_style::FORM_CONTROL_H))
+            .px(px(10.0))
             .py_1()
-            .rounded_md()
+            .rounded(px(settings_style::FORM_RADIUS))
             .bg(theme.input_bg)
             .border_1()
             .border_color(if active {
@@ -7303,7 +7085,7 @@ impl ShellView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_muted)
                     .child(placeholder),
             );
@@ -7314,7 +7096,7 @@ impl ShellView {
             el = el.child(super::ime_preedit::field_row(
                 display,
                 caret,
-                14.0,
+                13.0,
                 theme.text_primary,
                 theme.accent,
                 Rgba {
@@ -7328,7 +7110,7 @@ impl ShellView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_primary)
                     .child(SharedString::from(display.to_owned())),
             );
@@ -7392,43 +7174,10 @@ impl ShellView {
         let new_page_quick_connect = view.new_page_quick_connect;
         let debug_logging = view.debug_logging_enabled;
 
-        let mut group = settings_group(theme);
-        group = group.child(Self::settings_toggle_row(
-            "settings-confirm-close",
-            "Confirm before closing tabs",
-            "",
-            confirm_close,
-            SettingsFocus::ConfirmClose,
-            focus,
-            theme,
-            cx,
-            move |this, window, cx| {
-                this.apply_settings_edit(
-                    SettingsEdit::ConfirmCloseSession(!confirm_close),
-                    window,
-                    cx,
-                );
-            },
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_toggle_row(
-            "settings-confirm-quit",
-            "Confirm before quitting",
-            "",
-            confirm_quit,
-            SettingsFocus::ConfirmQuit,
-            focus,
-            theme,
-            cx,
-            move |this, window, cx| {
-                this.apply_settings_edit(SettingsEdit::ConfirmQuitApp(!confirm_quit), window, cx);
-            },
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_toggle_row(
+        let startup = settings_group(theme).child(Self::settings_toggle_row(
             "settings-new-page-quick-connect",
             "Show Quick Connect on new pages",
-            "",
+            "For new pages only.",
             new_page_quick_connect,
             SettingsFocus::NewPageQuickConnect,
             focus,
@@ -7442,11 +7191,77 @@ impl ShellView {
                 );
             },
         ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_toggle_row(
+
+        let confirmations = settings_group(theme)
+            .child(Self::settings_toggle_row(
+                "settings-confirm-close",
+                "Confirm before closing tabs",
+                "",
+                confirm_close,
+                SettingsFocus::ConfirmClose,
+                focus,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.apply_settings_edit(
+                        SettingsEdit::ConfirmCloseSession(!confirm_close),
+                        window,
+                        cx,
+                    );
+                },
+            ))
+            .child(settings_divider(theme))
+            .child(Self::settings_toggle_row(
+                "settings-confirm-quit",
+                "Confirm before quitting",
+                "",
+                confirm_quit,
+                SettingsFocus::ConfirmQuit,
+                focus,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.apply_settings_edit(
+                        SettingsEdit::ConfirmQuitApp(!confirm_quit),
+                        window,
+                        cx,
+                    );
+                },
+            ));
+
+        // Real Host-backed language dropdown. Choosing an option emits
+        // `set_ui_language`; the trigger follows `settings_language_text`
+        // only, so nothing changes until the Host projection echoes back.
+        let interface = settings_group(theme)
+            .child(Self::settings_choice_row(
+                "settings-language",
+                "Language",
+                "Applies immediately.",
+                SettingsFocus::Language,
+                dialog,
+                view,
+                theme,
+                cx,
+            ))
+            .child(settings_divider(theme))
+            .child(Self::settings_action_row(
+                "settings-keyboard-shortcuts",
+                "Keyboard Shortcuts",
+                "",
+                "Open",
+                SettingsFocus::Shortcuts,
+                focus,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.apply_settings_edit(SettingsEdit::OpenShortcuts, window, cx);
+                },
+            ));
+
+        let diagnostics = settings_group(theme).child(Self::settings_toggle_row(
             "settings-debug-logging",
             "Debug logging",
-            "Write debug logs to the logs folder in the config directory.",
+            "Write diagnostic details to log files.",
             debug_logging,
             SettingsFocus::DebugLogging,
             focus,
@@ -7456,42 +7271,37 @@ impl ShellView {
                 this.apply_settings_edit(SettingsEdit::DebugLogging(!debug_logging), window, cx);
             },
         ));
-        group = group.child(settings_divider(theme));
-        // Real Host-backed language dropdown. Choosing an option emits
-        // `set_ui_language`; the trigger follows `settings_language_text`
-        // only, so nothing changes until the Host projection echoes back.
-        group = group.child(Self::settings_choice_row(
-            "settings-language",
-            "Language",
-            "Applies immediately.",
-            SettingsFocus::Language,
-            dialog,
-            view,
-            theme,
-            cx,
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_action_row(
-            "settings-keyboard-shortcuts",
-            "Keyboard Shortcuts",
-            "",
-            "Open",
-            SettingsFocus::Shortcuts,
-            focus,
-            theme,
-            cx,
-            move |this, window, cx| {
-                this.apply_settings_edit(SettingsEdit::OpenShortcuts, window, cx);
-            },
-        ));
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .w_full()
             .flex_none()
-            .child(group)
+            .child(settings_style::form_section(
+                settings_tr("Startup"),
+                "",
+                startup,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                settings_tr("Confirmations"),
+                "",
+                confirmations,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                settings_tr("Interface"),
+                "",
+                interface,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                settings_tr("Diagnostics"),
+                "",
+                diagnostics,
+                theme,
+            ))
     }
 
     // --- Appearance ---------------------------------------------------------
@@ -7526,8 +7336,9 @@ impl ShellView {
 
         let mut page = div().flex().flex_col().gap_4().w_full().flex_none();
 
+        // --- Theme ----------------------------------------------------------
         // Theme mode dropdown: System / Light / Dark -> Host indexes 0 / 1 / 2.
-        page = page.child(settings_group(theme).child(Self::settings_choice_row(
+        let mut theme_card = settings_group(theme).child(Self::settings_choice_row(
             "settings-appearance-mode",
             "Theme mode",
             "",
@@ -7536,7 +7347,7 @@ impl ShellView {
             view,
             theme,
             cx,
-        )));
+        ));
 
         // Accent swatches: index 0 is Follow system (split light/dark
         // placeholder from the Host swatches); 1..=6 are the presets.
@@ -7547,7 +7358,7 @@ impl ShellView {
             .justify_between()
             .gap_4()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -7559,12 +7370,13 @@ impl ShellView {
                     .child(
                         div()
                             .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .child(settings_tr("Accent colour")),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .child(settings_tr("Applies immediately.")),
                     ),
@@ -7654,7 +7466,7 @@ impl ShellView {
                     ),
             );
         }
-        page = page.child(settings_group(theme).child(accent_row));
+        theme_card = theme_card.child(settings_divider(theme)).child(accent_row);
 
         // Reduce motion: persisted immediately by the Host
         // (`set_reduce_motion([bool])`, `[ui] reduce_motion`), projected back
@@ -7662,19 +7474,31 @@ impl ShellView {
         // Settings open fade below and to GPUI's global
         // `App::set_reduce_motion` (any built-in animation renders static).
         let reduce_motion = view.reduce_motion;
-        page = page.child(settings_group(theme).child(Self::settings_toggle_row(
-            "settings-reduce-motion",
-            "Reduce motion",
-            "Turns off non-essential interface animations.",
-            reduce_motion,
-            SettingsFocus::ReduceMotion,
-            focus,
+        theme_card = theme_card
+            .child(settings_divider(theme))
+            .child(Self::settings_toggle_row(
+                "settings-reduce-motion",
+                "Reduce motion",
+                "Turns off non-essential interface animations.",
+                reduce_motion,
+                SettingsFocus::ReduceMotion,
+                focus,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.apply_settings_edit(
+                        SettingsEdit::ReduceMotion(!reduce_motion),
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        page = page.child(settings_style::form_section(
+            settings_tr("Theme"),
+            "",
+            theme_card,
             theme,
-            cx,
-            move |this, window, cx| {
-                this.apply_settings_edit(SettingsEdit::ReduceMotion(!reduce_motion), window, cx);
-            },
-        )));
+        ));
 
         // Terminal Styles manager entry: opens the Host Theme Manager
         // (`open_theme_manager`) through the normal Settings dispatch. The
@@ -7684,43 +7508,19 @@ impl ShellView {
         // the Theme Manager first. Tab focuses the button (Enter / Space
         // activate it); a pending save disables it like the Save guard.
         let styles_enabled = terminal_styles_entry_enabled(SettingsTab::Appearance, save_pending);
-        let styles_label = settings_tr("Manage terminal styles...");
-        let mut styles_button = if styles_enabled {
-            settings_button(
-                SharedString::from(TERMINAL_STYLES_BUTTON_ID),
-                "Manage terminal styles...",
-                false,
-                Some(SettingsFocus::TerminalStyles),
-                focus,
-                theme,
-                cx,
-                |this, window, cx| {
-                    this.apply_settings_edit(terminal_styles_manager_edit(), window, cx);
-                },
-            )
-        } else {
-            div()
-                .id(TERMINAL_STYLES_BUTTON_ID)
-                .role(Role::Button)
-                .aria_label(styles_label)
-                .h(px(28.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px_3()
-                .rounded_md()
-                .bg(theme.control_bg)
-                .text_color(theme.text_secondary)
-                .opacity(0.5)
-                .cursor_not_allowed()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(styles_label)
-        };
-        if styles_focused && styles_enabled {
-            styles_button = styles_button.border_1().border_color(theme.focus_ring);
-        }
+        let styles_button = settings_style::form_button(
+            SharedString::from(TERMINAL_STYLES_BUTTON_ID),
+            settings_tr("Manage…"),
+            settings_tr("Manage terminal styles"),
+            settings_style::FormButtonTone::Secondary,
+            styles_focused,
+            styles_enabled,
+            theme,
+            cx,
+            |this, window, cx| {
+                this.apply_settings_edit(terminal_styles_manager_edit(), window, cx);
+            },
+        );
         let styles_row = div()
             .flex()
             .flex_row()
@@ -7728,7 +7528,7 @@ impl ShellView {
             .justify_between()
             .gap_4()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -7740,47 +7540,46 @@ impl ShellView {
                     .child(
                         div()
                             .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .child(settings_tr("Terminal styles")),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .whitespace_normal()
                             .child(settings_tr("Preview and edit terminal colour schemes.")),
                     ),
             )
             .child(styles_button);
-        page = page.child(
-            settings_group(theme)
-                .child(styles_row)
-                .child(settings_divider(theme))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_none()
-                        .w_full()
-                        .px_3()
-                        .py_2p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(settings_tr("Preview")),
-                        )
-                        .child(Self::settings_appearance_preview_box(view, theme)),
-                ),
-        );
+        let styles_card = settings_group(theme)
+            .child(styles_row)
+            .child(settings_divider(theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_none()
+                    .w_full()
+                    .px(px(16.0))
+                    .py_2p5()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_secondary)
+                            .child(settings_tr("Preview")),
+                    )
+                    .child(Self::settings_appearance_preview_box(view, theme)),
+            );
 
         // Font size: real numeric text input backed by the Host draft action.
         let font_row = Self::settings_number_row(
             "settings-font-size",
             "Font size",
-            "6–72 px. Applied to open terminals when you save.",
+            "6–72 px. Applied to open terminals on save.",
             SettingsNumberField::FontSize,
             dialog,
             theme,
@@ -7832,7 +7631,7 @@ impl ShellView {
             .justify_between()
             .gap_4()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -7844,15 +7643,16 @@ impl ShellView {
                     .child(
                         div()
                             .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .child(settings_tr("Backup font")),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .whitespace_normal()
-                            .child(settings_tr("Optional fallback for missing glyphs.")),
+                            .child(settings_tr("Fallback for missing glyphs.")),
                     ),
             )
             .child(
@@ -7904,21 +7704,28 @@ impl ShellView {
             type_group = type_group.child(settings_divider(theme));
             type_group = type_group.child(
                 div()
-                    .px_3()
+                    .px(px(16.0))
                     .py_2()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .whitespace_normal()
                     .child(settings_tr(hint)),
             );
         }
-        page = page.child(type_group);
+        let mut terminal_section = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .flex_none()
+            .child(styles_card)
+            .child(type_group);
 
         if let Some(error) = font_pick_error.filter(|error| !error.trim().is_empty()) {
-            page = page.child(
+            terminal_section = terminal_section.child(
                 div()
                     .px_1()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.critical)
                     .whitespace_normal()
                     .child(SharedString::from(error.to_owned())),
@@ -7930,17 +7737,17 @@ impl ShellView {
             } else {
                 theme.text_muted
             };
-            page = page.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(color)
-                    .child(SharedString::from(settings_status_display(
-                        &view.appearance_status_text,
-                    ))),
-            );
+            terminal_section =
+                terminal_section.child(div().px_1().text_size(px(12.0)).text_color(color).child(
+                    SharedString::from(settings_status_display(&view.appearance_status_text)),
+                ));
         }
-        page
+        page.child(settings_style::form_section(
+            settings_tr("Terminal appearance"),
+            "",
+            terminal_section,
+            theme,
+        ))
     }
 
     /// Inline terminal preview on Settings → Appearance, painted from the
@@ -7989,94 +7796,100 @@ impl ShellView {
         let focus = dialog.focus;
         let auto_copy = view.auto_copy;
 
-        let mut group = settings_group(theme);
-        group = group.child(Self::settings_toggle_row(
-            "settings-terminal-auto-copy",
-            "Auto-copy on select",
-            "",
-            auto_copy,
-            SettingsFocus::AutoCopy,
-            focus,
-            theme,
-            cx,
-            move |this, window, cx| {
-                this.apply_settings_edit(SettingsEdit::TerminalAutoCopy(!auto_copy), window, cx);
-            },
-        ));
-        group = group.child(settings_divider(theme));
+        // --- Interaction ----------------------------------------------------
         // Index meanings are the Host's `runtime/settings.rs` helpers:
         // middle click 0 Paste / 1 Do nothing; right click 0 Context menu /
         // 1 Paste / 2 Do nothing; multi-line paste 0 Ask / 1 Paste / 2 Block;
         // wide-line mode 0 Truncate / 1 Wrap.
-        group = group.child(Self::settings_choice_row(
-            "settings-terminal-middle-click",
-            "Middle click",
-            "",
-            SettingsFocus::MiddleClick,
-            dialog,
-            view,
-            theme,
-            cx,
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_choice_row(
-            "settings-terminal-right-click",
-            "Right click",
-            "",
-            SettingsFocus::RightClick,
-            dialog,
-            view,
-            theme,
-            cx,
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_choice_row(
-            "settings-terminal-multi-line-paste",
-            "Multi-line paste",
-            "How pasted text with line breaks is handled.",
-            SettingsFocus::MultiLinePaste,
-            dialog,
-            view,
-            theme,
-            cx,
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_choice_row(
-            "settings-terminal-wide-line-mode",
-            "Wide lines",
-            "",
-            SettingsFocus::WideLineMode,
-            dialog,
-            view,
-            theme,
-            cx,
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_number_row(
-            "settings-terminal-scrollback-lines",
-            "Maximum scrollback lines",
-            "100–1,000,000",
-            SettingsNumberField::ScrollbackLines,
-            dialog,
-            theme,
-            cx,
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_number_row(
-            "settings-terminal-scrollback-cells",
-            "Maximum scrollback cells",
-            "100,000–100,000,000",
-            SettingsNumberField::ScrollbackMaxCells,
-            dialog,
-            theme,
-            cx,
-        ));
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_action_row(
+        let interaction = settings_group(theme)
+            .child(Self::settings_toggle_row(
+                "settings-terminal-auto-copy",
+                "Auto-copy on select",
+                "",
+                auto_copy,
+                SettingsFocus::AutoCopy,
+                focus,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    this.apply_settings_edit(
+                        SettingsEdit::TerminalAutoCopy(!auto_copy),
+                        window,
+                        cx,
+                    );
+                },
+            ))
+            .child(settings_divider(theme))
+            .child(Self::settings_choice_row(
+                "settings-terminal-middle-click",
+                "Middle click",
+                "",
+                SettingsFocus::MiddleClick,
+                dialog,
+                view,
+                theme,
+                cx,
+            ))
+            .child(settings_divider(theme))
+            .child(Self::settings_choice_row(
+                "settings-terminal-right-click",
+                "Right click",
+                "",
+                SettingsFocus::RightClick,
+                dialog,
+                view,
+                theme,
+                cx,
+            ))
+            .child(settings_divider(theme))
+            .child(Self::settings_choice_row(
+                "settings-terminal-multi-line-paste",
+                "Multi-line paste",
+                "Action for pasted line breaks.",
+                SettingsFocus::MultiLinePaste,
+                dialog,
+                view,
+                theme,
+                cx,
+            ))
+            .child(settings_divider(theme))
+            .child(Self::settings_choice_row(
+                "settings-terminal-wide-line-mode",
+                "Wide lines",
+                "",
+                SettingsFocus::WideLineMode,
+                dialog,
+                view,
+                theme,
+                cx,
+            ));
+
+        let scrollback = settings_group(theme)
+            .child(Self::settings_number_row(
+                "settings-terminal-scrollback-lines",
+                "Maximum scrollback lines",
+                "100–1,000,000",
+                SettingsNumberField::ScrollbackLines,
+                dialog,
+                theme,
+                cx,
+            ))
+            .child(settings_divider(theme))
+            .child(Self::settings_number_row(
+                "settings-terminal-scrollback-cells",
+                "Maximum scrollback cells",
+                "100,000–100,000,000",
+                SettingsNumberField::ScrollbackMaxCells,
+                dialog,
+                theme,
+                cx,
+            ));
+
+        let reset = settings_group(theme).child(Self::settings_action_row(
             "settings-terminal-reset",
-            "Reset terminal defaults",
-            "Restore default terminal interactions and scrollback limits.",
-            "Reset defaults",
+            "Restore defaults",
+            "Reset interaction and scrollback settings.",
+            "Reset",
             SettingsFocus::TerminalReset,
             focus,
             theme,
@@ -8092,7 +7905,24 @@ impl ShellView {
             .gap_4()
             .w_full()
             .flex_none()
-            .child(group)
+            .child(settings_style::form_section(
+                settings_tr("Interaction"),
+                "",
+                interaction,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                settings_tr("Scrollback"),
+                "",
+                scrollback,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                settings_tr("Reset"),
+                "",
+                reset,
+                theme,
+            ))
     }
 
     // --- SFTP ---------------------------------------------------------------
@@ -8113,13 +7943,11 @@ impl ShellView {
             download_dir.clone()
         };
 
-        let mut page = div().flex().flex_col().gap_4().w_full().flex_none();
-
-        let mut group = settings_group(theme);
-        group = group.child(Self::settings_toggle_row(
+        let mut browsing = settings_group(theme);
+        browsing = browsing.child(Self::settings_toggle_row(
             "settings-sftp-show-local-directory",
             "Show local directory",
-            "When hidden, downloads are saved to the default download directory.",
+            "Hidden downloads use the default folder.",
             show_local,
             SettingsFocus::SftpShowLocalDirectory,
             focus,
@@ -8133,7 +7961,7 @@ impl ShellView {
                 );
             },
         ));
-        group = group.child(settings_divider(theme));
+        browsing = browsing.child(settings_divider(theme));
         // Default download directory: read-only Host draft value + native folder
         // picker (GPUI `prompt_for_paths`, directories only) + Clear. The Host
         // validates and persists it on Save; empty means the system Downloads
@@ -8146,7 +7974,7 @@ impl ShellView {
             .justify_between()
             .gap_4()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -8158,17 +7986,16 @@ impl ShellView {
                     .child(
                         div()
                             .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .child(settings_tr("Default download directory")),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .whitespace_normal()
-                            .child(settings_tr(
-                                "Leave empty to use the system Downloads folder.",
-                            )),
+                            .child(settings_tr("Leave empty to use Downloads.")),
                     ),
             )
             .child(
@@ -8222,9 +8049,9 @@ impl ShellView {
                         ))
                     }),
             );
-        group = group.child(download_dir_row);
-        group = group.child(settings_divider(theme));
-        group = group.child(Self::settings_toggle_row(
+        browsing = browsing.child(download_dir_row);
+        browsing = browsing.child(settings_divider(theme));
+        browsing = browsing.child(Self::settings_toggle_row(
             "settings-sftp-show-hidden",
             "Show hidden files",
             "",
@@ -8237,10 +8064,10 @@ impl ShellView {
                 this.apply_settings_edit(SettingsEdit::SftpShowHidden(!show_hidden), window, cx);
             },
         ));
-        group = group.child(settings_divider(theme));
+
         // Conflict index: 0 Ask / 1 Replace / 2 Skip / 3 Stop
         // (`SettingsSftpDraft::conflict_index` in runtime/settings.rs).
-        group = group.child(Self::settings_choice_row(
+        let mut transfer = settings_group(theme).child(Self::settings_choice_row(
             "settings-sftp-conflict",
             "Conflict action",
             "",
@@ -8250,51 +8077,34 @@ impl ShellView {
             theme,
             cx,
         ));
-        page = page.child(group);
 
         // External editor: options come from the Host projection; the selected
         // index is sent straight back (never guessed from the label).
-        let mut editor_group = settings_group(theme);
         let options = view.sftp_editor_options.clone();
         if options.is_empty() {
-            // Same label/description header, then the honest empty state.
-            editor_group = editor_group.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .flex_none()
-                    .px_3()
-                    .py_2p5()
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme.text_primary)
-                            .child(settings_tr("External editor")),
-                    ),
-            );
-            editor_group =
-                editor_group
-                    .child(settings_divider(theme))
-                    .child(settings_readonly_row(
-                        "Editor options",
-                        settings_tr("None"),
-                        settings_tr("No external editors detected."),
-                        theme,
-                    ));
+            transfer = transfer
+                .child(settings_divider(theme))
+                .child(settings_readonly_row(
+                    "External editor",
+                    settings_tr("None"),
+                    settings_tr("No external editors detected."),
+                    theme,
+                ));
         } else {
             // External editor dropdown, options supplied by the Host
             // projection; choosing sends the selected index back.
-            editor_group = editor_group.child(Self::settings_choice_row(
-                "settings-sftp-editor",
-                "External editor",
-                "",
-                SettingsFocus::SftpEditor,
-                dialog,
-                view,
-                theme,
-                cx,
-            ));
+            transfer = transfer
+                .child(settings_divider(theme))
+                .child(Self::settings_choice_row(
+                    "settings-sftp-editor",
+                    "External editor",
+                    "",
+                    SettingsFocus::SftpEditor,
+                    dialog,
+                    view,
+                    theme,
+                    cx,
+                ));
         }
         if view.sftp_editor_custom_visible {
             let path = if view.sftp_editor_path_text.trim().is_empty() {
@@ -8302,18 +8112,34 @@ impl ShellView {
             } else {
                 view.sftp_editor_path_text.trim().to_owned()
             };
-            editor_group =
-                editor_group
-                    .child(settings_divider(theme))
-                    .child(settings_readonly_row(
-                        "Custom editor path",
-                        &path,
-                        "",
-                        theme,
-                    ));
+            transfer = transfer
+                .child(settings_divider(theme))
+                .child(settings_readonly_row(
+                    "Custom editor path",
+                    &path,
+                    "",
+                    theme,
+                ));
         }
-        page = page.child(editor_group);
 
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .flex_none()
+            .child(settings_style::form_section(
+                settings_tr("Browsing"),
+                "",
+                browsing,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                settings_tr("Transfer"),
+                "",
+                transfer,
+                theme,
+            ));
         if !view.sftp_status_text.trim().is_empty() {
             let color = if view.sftp_status_is_error() {
                 theme.critical
@@ -8322,15 +8148,9 @@ impl ShellView {
             } else {
                 theme.text_muted
             };
-            page = page.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(color)
-                    .child(SharedString::from(settings_status_display(
-                        &view.sftp_status_text,
-                    ))),
-            );
+            page = page.child(div().px_1().text_size(px(12.0)).text_color(color).child(
+                SharedString::from(settings_status_display(&view.sftp_status_text)),
+            ));
         }
         page
     }
@@ -8374,7 +8194,7 @@ impl ShellView {
             .items_center()
             .gap_2()
             .w_full()
-            .px_3()
+            .px(px(16.0))
             .py_2p5();
         for action in master_password_actions(view) {
             if action == MasterPasswordAction::Reset {
@@ -8413,19 +8233,16 @@ impl ShellView {
             ));
         }
         status_group = status_group.child(action_row);
-        status_group = status_group.child(settings_divider(theme));
         let caption = if view.master_password_set {
-            settings_tr(
-                "Removing stops protecting saved data. Resetting deletes protected data. Neither can be undone.",
-            )
+            settings_tr("Remove stops encryption; Reset deletes protected data.")
         } else {
-            settings_tr("Set a password to encrypt saved sessions and keys.")
+            settings_tr("Encrypt saved sessions and keys with a master password.")
         };
         status_group = status_group.child(
             div()
-                .px_3()
-                .py_2p5()
-                .text_xs()
+                .px(px(16.0))
+                .pb_2p5()
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(caption),
         );
@@ -8459,8 +8276,18 @@ impl ShellView {
             .gap_4()
             .w_full()
             .flex_none()
-            .child(status_group)
-            .child(items_group)
+            .child(settings_style::form_section(
+                settings_tr("Master password"),
+                "",
+                status_group,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                settings_tr("Stored items"),
+                "",
+                items_group,
+                theme,
+            ))
     }
 
     // --- MCP ----------------------------------------------------------------
@@ -8494,7 +8321,7 @@ impl ShellView {
             .flex_col()
             .gap_1()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -8513,12 +8340,13 @@ impl ShellView {
                             .child(
                                 div()
                                     .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
                                     .child(settings_tr(title)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .text_color(theme.text_muted)
                                     .child(settings_tr(description)),
                             ),
@@ -8589,7 +8417,7 @@ impl ShellView {
         server = server.child(Self::settings_toggle_row(
             "settings-mcp-enabled",
             "Enable MCP",
-            "Starts the local MCP endpoint for AI clients.",
+            "Starts the local MCP endpoint.",
             enabled,
             SettingsFocus::McpEnabled,
             focus,
@@ -8599,11 +8427,12 @@ impl ShellView {
                 this.apply_settings_edit(SettingsEdit::McpEnabled(!enabled), window, cx);
             },
         ));
+        server = server.child(settings_divider(theme));
         let resident = view.resident_in_tray;
         server = server.child(Self::settings_toggle_row(
             "settings-resident-in-tray",
-            "Keep running in the tray after closing windows",
-            "Keep MCP running in the background after all windows close. Reopen or quit from the tray.",
+            "Keep running in tray",
+            "Keeps MCP available after all windows close.",
             resident,
             SettingsFocus::ResidentInTray,
             focus,
@@ -8617,7 +8446,7 @@ impl ShellView {
         server = server.child(Self::settings_choice_row(
             "settings-mcp-listen",
             "Listen address",
-            "LAN mode is safer with an API key.",
+            "LAN listening needs an API key.",
             SettingsFocus::McpListen,
             dialog,
             view,
@@ -8632,7 +8461,7 @@ impl ShellView {
             .flex_col()
             .gap_1()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -8651,14 +8480,15 @@ impl ShellView {
                             .child(
                                 div()
                                     .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
                                     .child(settings_tr("Port")),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .text_color(theme.text_muted)
-                                    .child(settings_tr("1–65535. Press Enter or Apply to save.")),
+                                    .child(settings_tr("1–65535. Enter or Apply saves.")),
                             ),
                     )
                     .child(
@@ -8698,7 +8528,7 @@ impl ShellView {
         } else if port_pending {
             port_row = port_row.child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(settings_tr("Saving port…")),
             );
@@ -8715,13 +8545,11 @@ impl ShellView {
         let api_key_set = !view.mcp_api_key_text.trim().is_empty();
         let key_label = settings_tr(mcp_api_key_label(&view.mcp_api_key_text)).to_owned();
         let key_note = if key_editing {
-            settings_tr("The key is hidden. Press Enter or Save key to submit.")
+            settings_tr("Hidden. Enter or Save key to submit.")
         } else if enabled {
-            settings_tr(
-                "Optional; recommended for LAN. Editing or generating replaces the key immediately.",
-            )
+            settings_tr("Recommended for LAN. Changes replace the key immediately.")
         } else {
-            settings_tr("Optional; recommended for LAN. Enable MCP to generate or copy the key.")
+            settings_tr("Recommended for LAN. Enable MCP to generate or copy.")
         };
         let mut key_right = div().flex().flex_col().items_end().gap_1().flex_none();
         if key_editing {
@@ -8743,7 +8571,7 @@ impl ShellView {
             if key_pending {
                 key_right = key_right.child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(theme.text_muted)
                         .child(settings_tr("Saving key…")),
                 );
@@ -8797,7 +8625,7 @@ impl ShellView {
                 };
                 key_right = key_right.child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(theme.text_muted)
                         .child(settings_tr(busy)),
                 );
@@ -8869,7 +8697,7 @@ impl ShellView {
             .flex_col()
             .gap_1()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
@@ -8888,10 +8716,16 @@ impl ShellView {
                             .child(
                                 div()
                                     .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
                                     .child(settings_tr("API key")),
                             )
-                            .child(div().text_xs().text_color(theme.text_muted).child(key_note)),
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child(key_note),
+                            ),
                     )
                     .child(key_right),
             );
@@ -8899,7 +8733,12 @@ impl ShellView {
             key_row = key_row.child(settings_inline_error(error, theme));
         }
         server = server.child(key_row);
-        page = page.child(server);
+        page = page.child(settings_style::form_section(
+            settings_tr("Server"),
+            "",
+            server,
+            theme,
+        ));
 
         // --- Permissions ----------------------------------------------------
         let mut permissions = settings_group(theme);
@@ -8924,7 +8763,7 @@ impl ShellView {
         permissions = permissions.child(Self::settings_toggle_row(
             "settings-mcp-control-user",
             "Control user connections",
-            "Let AI use user-created connections. Requires View.",
+            "Let AI use them. Requires View.",
             control_user,
             SettingsFocus::McpControlUser,
             focus,
@@ -8942,7 +8781,7 @@ impl ShellView {
         permissions = permissions.child(Self::settings_toggle_row(
             "settings-mcp-auto-approve",
             "Auto-approve control",
-            "Skip the control approval prompt. Only applies while MCP is enabled.",
+            "Skip approval for control requests.",
             auto_approve,
             SettingsFocus::McpAutoApprove,
             focus,
@@ -8961,7 +8800,7 @@ impl ShellView {
             "settings-mcp-grant-minutes-input",
             McpField::GrantMinutes,
             "Approval retention",
-            "1–1440 minutes. Press Enter to save.",
+            "1–1440 minutes. Enter saves.",
             "1–1440",
             "Saving approval retention…",
             dialog,
@@ -8973,7 +8812,7 @@ impl ShellView {
             "settings-mcp-timeout-secs-input",
             McpField::TimeoutSecs,
             "Approval timeout",
-            "1–3600 seconds. Press Enter to save.",
+            "1–3600 seconds. Enter saves.",
             "1–3600",
             "Saving approval timeout…",
             dialog,
@@ -8989,7 +8828,7 @@ impl ShellView {
                 .child(Self::settings_choice_row(
                     "settings-mcp-timeout-action",
                     "On timeout",
-                    "What happens if approval times out.",
+                    "",
                     SettingsFocus::McpTimeoutAction,
                     dialog,
                     view,
@@ -8999,22 +8838,27 @@ impl ShellView {
         if let Some(error) = timeout_action_error.as_deref() {
             timeout_action_row = timeout_action_row.child(
                 div()
-                    .px_3()
+                    .px(px(16.0))
                     .pb_2p5()
                     .child(settings_inline_error(error, theme)),
             );
         } else if timeout_action_pending {
             timeout_action_row = timeout_action_row.child(
                 div()
-                    .px_3()
+                    .px(px(16.0))
                     .pb_2p5()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(settings_tr("Saving…")),
             );
         }
         permissions = permissions.child(timeout_action_row);
-        page = page.child(permissions);
+        page = page.child(settings_style::form_section(
+            settings_tr("Permissions"),
+            "",
+            permissions,
+            theme,
+        ));
 
         // --- Status + host config snippet (read-only) -----------------------
         let status_label = mcp_status_display(&view.mcp_status_text, &view.mcp_boundaries_text);
@@ -9033,7 +8877,7 @@ impl ShellView {
                 .justify_between()
                 .gap_4()
                 .flex_none()
-                .px_3()
+                .px(px(16.0))
                 .py_2p5()
                 .child(
                     div()
@@ -9045,14 +8889,15 @@ impl ShellView {
                         .child(
                             div()
                                 .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_primary)
                                 .child(settings_tr("Status")),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.0))
                                 .text_color(theme.text_muted)
-                                .child(settings_tr("Listening status.")),
+                                .child(settings_tr("MCP listener")),
                         ),
                 )
                 .child(
@@ -9075,27 +8920,26 @@ impl ShellView {
             .flex_col()
             .gap_0p5()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(
                 div()
                     .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_primary)
                     .child(settings_tr("MCP configuration")),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
-                    .child(settings_tr(
-                        "Connect with Streamable HTTP (/mcp) or SSE (/sse).",
-                    )),
+                    .child(settings_tr("Connect over HTTP (/mcp) or SSE (/sse).")),
             );
         if snippet.is_empty() {
             snippet_block = snippet_block.child(
                 div()
                     .mt_1()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(settings_tr("No configuration available.")),
             );
@@ -9125,17 +8969,12 @@ impl ShellView {
             snippet_block = snippet_block.child(code);
         }
         status_group = status_group.child(snippet_block);
-        page = page.child(status_group);
-
-        page.child(
-            div()
-                .px_1()
-                .text_xs()
-                .text_color(theme.text_muted)
-                .child(settings_tr(
-                    "Changes take effect immediately; Save is not required.",
-                )),
-        )
+        page.child(settings_style::form_section(
+            settings_tr("Status"),
+            "",
+            status_group,
+            theme,
+        ))
     }
 
     // --- Advanced -----------------------------------------------------------
@@ -9160,7 +8999,7 @@ impl ShellView {
             } else {
                 settings_tr("Off")
             },
-            settings_tr("Toggle on the General tab."),
+            settings_tr("Change it on General."),
             theme,
         ));
         diagnostics = diagnostics.child(settings_divider(theme));
@@ -9172,28 +9011,16 @@ impl ShellView {
                 .flex_col()
                 .gap_1()
                 .flex_none()
-                .px_3()
+                .px(px(16.0))
                 .py_2p5()
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(theme.text_primary)
-                                .child(settings_tr("Debug log folder")),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(theme.text_muted)
-                                .child(settings_tr("Read-only")),
-                        ),
+                    div().flex().flex_row().items_center().child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(settings_tr("Debug log folder")),
+                    ),
                 )
                 .child(
                     div()
@@ -9202,15 +9029,15 @@ impl ShellView {
                         .items_center()
                         .flex_none()
                         .w_full()
-                        .min_h(px(28.0))
-                        .px_2()
+                        .min_h(px(32.0))
+                        .px(px(10.0))
                         .py_1()
-                        .rounded_md()
+                        .rounded(px(settings_style::FORM_RADIUS))
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.input_bg)
                         .font_family("Consolas")
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(debug_log_dir_display)),
                 ),
@@ -9221,7 +9048,12 @@ impl ShellView {
             .gap_4()
             .w_full()
             .flex_none()
-            .child(diagnostics)
+            .child(settings_style::form_section(
+                settings_tr("Diagnostics"),
+                "",
+                diagnostics,
+                theme,
+            ))
     }
 }
 
@@ -9395,17 +9227,17 @@ mod tests {
     }
 
     #[test]
-    fn settings_tabs_follow_the_historical_section_order() {
+    fn settings_tabs_follow_the_nav_group_order() {
         assert_eq!(
             SettingsTab::ALL.map(SettingsTab::label),
             [
                 "General",
                 "Appearance",
                 "Terminal",
+                "SFTP",
                 "Security",
                 "MCP",
                 "Advanced",
-                "SFTP"
             ]
         );
         assert_eq!(SettingsTab::ALL.len(), 7);
@@ -9419,13 +9251,25 @@ mod tests {
             );
             assert!(!tab.description().is_empty());
         }
-        // The new sections sit between Security and SFTP in the cycle.
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::group),
+            [
+                "Application",
+                "Application",
+                "Application",
+                "Application",
+                "Access",
+                "Access",
+                "System",
+            ]
+        );
+        // Application → Access → System, then wrap back to General.
+        assert_eq!(SettingsTab::Sftp.next(), SettingsTab::Security);
         assert_eq!(SettingsTab::Security.next(), SettingsTab::Mcp);
         assert_eq!(SettingsTab::Mcp.next(), SettingsTab::Advanced);
-        assert_eq!(SettingsTab::Advanced.next(), SettingsTab::Sftp);
-        assert_eq!(SettingsTab::Sftp.next(), SettingsTab::General);
-        assert_eq!(SettingsTab::General.previous(), SettingsTab::Sftp);
-        assert_eq!(SettingsTab::Sftp.previous(), SettingsTab::Advanced);
+        assert_eq!(SettingsTab::Advanced.next(), SettingsTab::General);
+        assert_eq!(SettingsTab::General.previous(), SettingsTab::Advanced);
+        assert_eq!(SettingsTab::Security.previous(), SettingsTab::Sftp);
         assert_eq!(SettingsTab::Mcp.previous(), SettingsTab::Security);
     }
 
@@ -11714,11 +11558,11 @@ mod tests {
         assert_eq!(settings_tr(SettingsTab::General.label()), "通用");
         assert_eq!(
             settings_tr(SettingsTab::Mcp.description()),
-            "本地 MCP 端点与 AI 权限。更改会立即生效。"
+            "本地端点与 AI 权限，修改立即生效。"
         );
         assert_eq!(
             settings_tr(SettingsTab::Advanced.description()),
-            "调试日志与运行时路径。"
+            "日志状态与诊断路径。"
         );
         assert_eq!(settings_tr("Theme mode"), "主题模式");
         assert_eq!(settings_tr("Save"), "保存");
@@ -12516,11 +12360,11 @@ mod tests {
         // read-only (manager rows keep their own read-only note).
         assert_eq!(
             SettingsTab::Security.description(),
-            "Master password actions and stored security items."
+            "Master password and stored items."
         );
         assert_eq!(
             settings_tr(SettingsTab::Security.description()),
-            "主密码操作与已存储的安全项。"
+            "主密码与已存条目。"
         );
         assert!(!settings_tr(SettingsTab::Security.description()).contains("只读"));
     }

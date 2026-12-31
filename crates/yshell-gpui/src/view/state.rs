@@ -49,9 +49,9 @@ use super::transfers_panel::TransfersView;
 pub mod metrics {
     /// Tab strip height. The MVP uses the native OS titlebar (GPUI examples'
     /// default), so the in-window chrome starts here.
-    pub const TABBAR_H: f32 = 34.0;
+    pub const TABBAR_H: f32 = 38.0;
     /// Status bar height.
-    pub const STATUS_H: f32 = 24.0;
+    pub const STATUS_H: f32 = 28.0;
     /// Default left dock width until the Host layout reports one.
     pub const SIDEBAR_W: f32 = 240.0;
     /// Default right dock width until the Host layout reports one.
@@ -1215,11 +1215,11 @@ pub struct AppThemeState {
 impl Default for AppThemeState {
     fn default() -> Self {
         // Same defaults as the Host's built-in "follow system" appearance:
-        // light accent #005fb8, dark accent #60cdff.
+        // Ink & Paper mist blue (light #2e5d80, dark #93b9e0).
         Self {
             mode_index: 0,
-            accent_light: [0x00, 0x5f, 0xb8],
-            accent_dark: [0x60, 0xcd, 0xff],
+            accent_light: [0x2e, 0x5d, 0x80],
+            accent_dark: [0x93, 0xb9, 0xe0],
         }
     }
 }
@@ -3695,16 +3695,16 @@ mod tests {
         let mut app = AppThemeState::default();
         assert!(!app.is_dark(false));
         assert!(app.is_dark(true));
-        assert_eq!(app.accent_rgb(false), [0x00, 0x5f, 0xb8]);
-        assert_eq!(app.accent_rgb(true), [0x60, 0xcd, 0xff]);
+        assert_eq!(app.accent_rgb(false), [0x2e, 0x5d, 0x80]);
+        assert_eq!(app.accent_rgb(true), [0x93, 0xb9, 0xe0]);
 
         app.mode_index = 1; // explicit light
         assert!(!app.is_dark(true));
-        assert_eq!(app.accent_rgb(true), [0x00, 0x5f, 0xb8]);
+        assert_eq!(app.accent_rgb(true), [0x2e, 0x5d, 0x80]);
 
         app.mode_index = 2; // explicit dark
         assert!(app.is_dark(false));
-        assert_eq!(app.accent_rgb(false), [0x60, 0xcd, 0xff]);
+        assert_eq!(app.accent_rgb(false), [0x93, 0xb9, 0xe0]);
 
         app.accent_light = [0x10, 0x20, 0x30];
         app.accent_dark = [0x40, 0x50, 0x60];

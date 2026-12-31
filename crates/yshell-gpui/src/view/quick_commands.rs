@@ -58,6 +58,7 @@ use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -1529,85 +1530,46 @@ fn tr(en: &'static str) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonTone {
-    Neutral,
-    Accent,
-    Critical,
-}
-
+/// Shared 30px Ink & Paper form button for the inline cards. Keeps the
+/// localized aria description / tooltip while the visual surface comes from
+/// `settings_style::form_button`.
 #[allow(clippy::too_many_arguments)]
-fn text_button(
+fn form_action_button(
     id: SharedString,
     label: &'static str,
     hint: &'static str,
+    tone: settings_style::FormButtonTone,
+    focused: bool,
     theme: &Theme,
-    tone: ButtonTone,
-    enabled: bool,
     action: ShellAction,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
-    // E4: disabled buttons keep their label/description and report a real
-    // AccessKit disabled state; the hover tooltip shows the reason.
-    let tooltip: SharedString = if enabled {
-        SharedString::from(tr(label))
-    } else {
-        SharedString::from(tr(hint))
-    };
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(tr(label))
-        .aria_description(tr(hint))
-        .aria_disabled(!enabled)
-        .h(px(22.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_1p5()
-        .rounded(px(4.0))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .child(tr(label));
-    if !enabled {
-        return accessibility::with_tooltip(
-            base.cursor_not_allowed()
-                .bg(theme.control_bg.opacity(0.5))
-                .text_color(theme.text_disabled),
-            tooltip,
-            theme,
-        );
-    }
-    let styled = match tone {
-        ButtonTone::Neutral => base
-            .bg(theme.control_bg)
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            }),
-        ButtonTone::Accent => base
-            .bg(theme.accent)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover)),
-        ButtonTone::Critical => base
-            .bg(theme.critical)
-            .text_color(theme.accent_text)
-            .hover(|style| style.opacity(0.9)),
-    };
-    accessibility::with_tooltip(
-        styled.cursor_pointer().on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.dispatch(action.clone(), window, cx);
-            }),
-        ),
-        tooltip,
+    let text = SharedString::from(tr(label));
+    let button = settings_style::form_button(
+        id,
+        text.clone(),
+        text.clone(),
+        tone,
+        focused,
+        true,
         theme,
+        cx,
+        move |this, window, cx| {
+            cx.stop_propagation();
+            this.dispatch(action.clone(), window, cx);
+        },
     )
+    .aria_description(tr(hint));
+    accessibility::with_tooltip(button, text, theme)
+}
+
+/// 13px field label above an inline editor control.
+fn form_field_label(label: &'static str, theme: &Theme) -> Div {
+    div()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_primary)
+        .child(tr(label))
 }
 
 /// One editable single-line field rendered as a styled box with a caret bar
@@ -1625,14 +1587,6 @@ fn editor_field(
     theme: &Theme,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
-    let mut el = div()
-        .id(id)
-        .role(Role::TextInput)
-        .aria_label(tr(aria))
-        .aria_placeholder(tr(placeholder));
-    if !value.is_empty() {
-        el = el.aria_value(SharedString::from(value.to_owned()));
-    }
     let mut content = div()
         .flex()
         .flex_row()
@@ -1649,7 +1603,7 @@ fn editor_field(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child(tr(placeholder)),
         );
@@ -1660,7 +1614,7 @@ fn editor_field(
         content = content.child(text_edit::line_with_caret(
             value,
             caret,
-            12.0,
+            13.0,
             theme.text_primary,
             theme.accent,
             Rgba {
@@ -1674,46 +1628,40 @@ fn editor_field(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(value.to_owned())),
         );
     }
-    el.flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .h(px(26.0))
-        .px_2()
-        .rounded(px(4.0))
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(if focused {
-            theme.focus_ring
-        } else {
-            theme.input_border
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.dispatch(ShellAction::QuickCommandFocusField { field }, window, cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.dispatch(ShellAction::QuickCommandFocusField { field }, window, cx);
-                this.open_text_context_menu(
-                    crate::view::text_context_menu::TextMenuTarget::QuickCommandEditor,
-                    ev.position.x.as_f32(),
-                    ev.position.y.as_f32(),
-                    cx,
-                );
-            }),
-        )
-        .child(content)
+    let mut el = settings_style::form_control_surface(theme, focused)
+        .id(id)
+        .role(Role::TextInput)
+        .aria_label(tr(aria))
+        .aria_placeholder(tr(placeholder));
+    if !value.is_empty() {
+        el = el.aria_value(SharedString::from(value.to_owned()));
+    }
+    el.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.dispatch(ShellAction::QuickCommandFocusField { field }, window, cx);
+        }),
+    )
+    .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            this.dispatch(ShellAction::QuickCommandFocusField { field }, window, cx);
+            this.open_text_context_menu(
+                crate::view::text_context_menu::TextMenuTarget::QuickCommandEditor,
+                ev.position.x.as_f32(),
+                ev.position.y.as_f32(),
+                cx,
+            );
+        }),
+    )
+    .child(content)
 }
 
 /// Visual separator of the local row / group context menu.
@@ -2156,14 +2104,6 @@ fn group_name_field(
     theme: &Theme,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
-    let mut el = div()
-        .id("quick-command-group-editor-name")
-        .role(Role::TextInput)
-        .aria_label(tr("Group name"))
-        .aria_placeholder(tr("Group name"));
-    if !value.is_empty() {
-        el = el.aria_value(SharedString::from(value));
-    }
     let mut content = div()
         .flex()
         .flex_row()
@@ -2179,7 +2119,7 @@ fn group_name_field(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child(tr("Group name")),
         );
@@ -2190,7 +2130,7 @@ fn group_name_field(
         content = content.child(text_edit::line_with_caret(
             value,
             caret,
-            12.0,
+            13.0,
             theme.text_primary,
             theme.accent,
             Rgba {
@@ -2204,38 +2144,32 @@ fn group_name_field(
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(value.to_owned())),
         );
     }
-    el.flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .h(px(26.0))
-        .px_2()
-        .rounded(px(4.0))
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(if focused {
-            theme.focus_ring
-        } else {
-            theme.input_border
-        })
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-                this.open_text_context_menu(
-                    crate::view::text_context_menu::TextMenuTarget::QuickCommandGroup,
-                    ev.position.x.as_f32(),
-                    ev.position.y.as_f32(),
-                    cx,
-                );
-            }),
-        )
-        .child(content)
+    let mut el = settings_style::form_control_surface(theme, focused)
+        .id("quick-command-group-editor-name")
+        .role(Role::TextInput)
+        .aria_label(tr("Group name"))
+        .aria_placeholder(tr("Group name"));
+    if !value.is_empty() {
+        el = el.aria_value(SharedString::from(value));
+    }
+    el.on_mouse_down(
+        MouseButton::Right,
+        cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
+            cx.stop_propagation();
+            this.open_text_context_menu(
+                crate::view::text_context_menu::TextMenuTarget::QuickCommandGroup,
+                ev.position.x.as_f32(),
+                ev.position.y.as_f32(),
+                cx,
+            );
+        }),
+    )
+    .child(content)
 }
 
 /// One full-width option row of the move-to-group picker. The current group
@@ -2440,171 +2374,196 @@ impl ShellView {
         // --- Host-projected add/edit dialog (inline card) -------------------
         if !hosted && view.editor_visible && !view.delete_visible {
             let editor_button = view.editor_button_focus;
-            let mut form = div()
-                .id("quick-command-editor")
+            let editor_description = if view.editor_id.is_empty() {
+                "Add a command you run often and launch it into the active terminal."
+            } else {
+                "Edit this quick command."
+            };
+            let mut fields = div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p_2()
-                .flex_none()
+                .gap_3()
                 .w_full()
-                .rounded_md()
-                .bg(theme.window_bg)
-                .border_1()
-                .border_color(theme.border)
+                .min_w_0()
+                .px(px(16.0))
+                .pt(px(16.0))
+                .pb(px(12.0))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_secondary)
-                        .child(editor_title),
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(editor_title),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_secondary)
+                                .child(tr(editor_description)),
+                        ),
                 )
-                .child(editor_field(
-                    "quick-command-editor-label",
-                    "Quick command name",
-                    "Name",
-                    &view.editor_label,
-                    view.editor_label_caret,
-                    editor_button.is_none() && view.focus == QuickCommandField::Label,
-                    QuickCommandField::Label,
-                    theme,
-                    cx,
-                ))
-                .child(editor_field(
-                    "quick-command-editor-command",
-                    "Command",
-                    "Command, e.g. ls -la",
-                    &view.editor_command,
-                    view.editor_command_caret,
-                    editor_button.is_none() && view.focus == QuickCommandField::Command,
-                    QuickCommandField::Command,
-                    theme,
-                    cx,
-                ));
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(form_field_label("Quick command name", theme))
+                        .child(editor_field(
+                            "quick-command-editor-label",
+                            "Quick command name",
+                            "Name",
+                            &view.editor_label,
+                            view.editor_label_caret,
+                            editor_button.is_none() && view.focus == QuickCommandField::Label,
+                            QuickCommandField::Label,
+                            theme,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(form_field_label("Command", theme))
+                        .child(editor_field(
+                            "quick-command-editor-command",
+                            "Command",
+                            "Command, e.g. ls -la",
+                            &view.editor_command,
+                            view.editor_command_caret,
+                            editor_button.is_none() && view.focus == QuickCommandField::Command,
+                            QuickCommandField::Command,
+                            theme,
+                            cx,
+                        )),
+                );
             if !view.editor_error.is_empty() {
-                form = form.child(
+                fields = fields.child(
                     div()
                         .id("quick-command-editor-error")
                         .w_full()
-                        .text_xs()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(12.0))
                         .text_color(theme.critical)
                         .child(SharedString::from(quick_command_error_display(
                             &view.editor_error,
                         ))),
                 );
             }
-            form = form.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap_1()
-                    .flex_none()
-                    .w_full()
-                    .child(ShellView::focus_ring_wrap(
-                        text_button(
+            let form = settings_style::group(theme)
+                .id("quick-command-editor")
+                .child(fields)
+                .child(
+                    settings_style::form_footer(theme)
+                        .justify_end()
+                        .gap_2()
+                        .px(px(16.0))
+                        .child(form_action_button(
                             SharedString::from("quick-command-editor-cancel"),
                             "Cancel",
                             "Close the editor without saving.",
+                            settings_style::FormButtonTone::Secondary,
+                            editor_button == Some(QuickCommandButton::Cancel),
                             theme,
-                            ButtonTone::Neutral,
-                            true,
                             cancel_quick_command_editor_action(),
                             cx,
-                        ),
-                        editor_button == Some(QuickCommandButton::Cancel),
-                        theme,
-                    ))
-                    .child(ShellView::focus_ring_wrap(
-                        text_button(
+                        ))
+                        .child(form_action_button(
                             SharedString::from("quick-command-editor-save"),
                             "Save",
                             "Save this quick command.",
+                            settings_style::FormButtonTone::Primary,
+                            editor_button == Some(QuickCommandButton::Save),
                             theme,
-                            ButtonTone::Accent,
-                            true,
                             view.save_action(),
                             cx,
-                        ),
-                        editor_button == Some(QuickCommandButton::Save),
-                        theme,
-                    )),
-            );
+                        )),
+                );
             body = body.child(form);
         }
 
         // --- Host-projected destructive delete confirmation -----------------
         if !hosted && view.delete_visible {
-            let confirm = div()
+            let confirm = settings_style::group(theme)
                 .id("quick-command-delete-confirm")
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .flex_none()
-                .w_full()
-                .rounded_md()
-                .bg(theme.window_bg)
-                .border_1()
-                .border_color(theme.critical)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(tr("Delete quick command?")),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(theme.text_primary)
-                        .child(SharedString::from(view.delete_label.as_str())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.critical)
-                        .child(tr("This cannot be undone.")),
-                )
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
+                        .flex_col()
                         .gap_1()
-                        .flex_none()
                         .w_full()
-                        .child(ShellView::focus_ring_wrap(
-                            text_button(
-                                SharedString::from("quick-command-delete-cancel"),
-                                "Cancel",
-                                "Keep this quick command.",
-                                theme,
-                                ButtonTone::Neutral,
-                                true,
-                                cancel_delete_quick_command_action(),
-                                cx,
-                            ),
+                        .min_w_0()
+                        .px(px(16.0))
+                        .pt(px(16.0))
+                        .pb(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.critical)
+                                .child(tr("Delete quick command?")),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(view.delete_label.as_str())),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(12.0))
+                                .text_color(theme.critical)
+                                .child(tr("This cannot be undone.")),
+                        ),
+                )
+                .child(
+                    settings_style::form_footer(theme)
+                        .justify_end()
+                        .gap_2()
+                        .px(px(16.0))
+                        .child(form_action_button(
+                            SharedString::from("quick-command-delete-cancel"),
+                            "Cancel",
+                            "Keep this quick command.",
+                            settings_style::FormButtonTone::Secondary,
                             view.delete_focus == QuickDeleteFocus::Cancel,
                             theme,
+                            cancel_delete_quick_command_action(),
+                            cx,
                         ))
-                        .child(ShellView::focus_ring_wrap(
-                            text_button(
-                                SharedString::from("quick-command-confirm-delete"),
-                                "Delete",
-                                "Permanently delete this quick command.",
-                                theme,
-                                ButtonTone::Critical,
-                                true,
-                                confirm_delete_quick_command_action(),
-                                cx,
-                            ),
+                        .child(form_action_button(
+                            SharedString::from("quick-command-confirm-delete"),
+                            "Delete",
+                            "Permanently delete this quick command.",
+                            settings_style::FormButtonTone::Danger,
                             view.delete_focus == QuickDeleteFocus::Delete,
                             theme,
+                            confirm_delete_quick_command_action(),
+                            cx,
                         )),
                 );
             body = body.child(confirm);
@@ -2617,82 +2576,104 @@ impl ShellView {
             } else {
                 tr("Rename group")
             };
-            let mut form = div()
-                .id("quick-command-group-editor")
+            let group_description = if view.group_editor_id.is_empty() {
+                "Create a group for quick commands."
+            } else {
+                "Rename this group."
+            };
+            let mut fields = div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p_2()
-                .flex_none()
+                .gap_3()
                 .w_full()
-                .rounded_md()
-                .bg(theme.window_bg)
-                .border_1()
-                .border_color(theme.border)
+                .min_w_0()
+                .px(px(16.0))
+                .pt(px(16.0))
+                .pb(px(12.0))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_secondary)
-                        .child(group_title),
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(group_title),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_secondary)
+                                .child(tr(group_description)),
+                        ),
                 )
-                .child(group_name_field(
-                    &view.group_editor_name,
-                    view.group_editor_caret,
-                    view.group_editor_button_focus.is_none(),
-                    theme,
-                    cx,
-                ));
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(form_field_label("Group name", theme))
+                        .child(group_name_field(
+                            &view.group_editor_name,
+                            view.group_editor_caret,
+                            view.group_editor_button_focus.is_none(),
+                            theme,
+                            cx,
+                        )),
+                );
             if !view.group_editor_error.is_empty() {
-                form = form.child(
+                fields = fields.child(
                     div()
                         .id("quick-command-group-editor-error")
                         .w_full()
-                        .text_xs()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(12.0))
                         .text_color(theme.critical)
                         .child(SharedString::from(quick_command_error_display(
                             &view.group_editor_error,
                         ))),
                 );
             }
-            form = form.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap_1()
-                    .flex_none()
-                    .w_full()
-                    .child(ShellView::focus_ring_wrap(
-                        text_button(
+            let form = settings_style::group(theme)
+                .id("quick-command-group-editor")
+                .child(fields)
+                .child(
+                    settings_style::form_footer(theme)
+                        .justify_end()
+                        .gap_2()
+                        .px(px(16.0))
+                        .child(form_action_button(
                             SharedString::from("quick-command-group-editor-cancel"),
                             "Cancel",
                             "Close the group editor without saving.",
+                            settings_style::FormButtonTone::Secondary,
+                            view.group_editor_button_focus == Some(QuickCommandButton::Cancel),
                             theme,
-                            ButtonTone::Neutral,
-                            true,
                             cancel_quick_command_group_editor_action(),
                             cx,
-                        ),
-                        view.group_editor_button_focus == Some(QuickCommandButton::Cancel),
-                        theme,
-                    ))
-                    .child(ShellView::focus_ring_wrap(
-                        text_button(
+                        ))
+                        .child(form_action_button(
                             SharedString::from("quick-command-group-editor-save"),
                             "Save",
                             "Save this group.",
+                            settings_style::FormButtonTone::Primary,
+                            view.group_editor_button_focus == Some(QuickCommandButton::Save),
                             theme,
-                            ButtonTone::Accent,
-                            true,
                             view.group_editor_save_action(),
                             cx,
-                        ),
-                        view.group_editor_button_focus == Some(QuickCommandButton::Save),
-                        theme,
-                    )),
-            );
+                        )),
+                );
             body = body.child(form);
         }
 
@@ -2703,83 +2684,80 @@ impl ShellView {
                 view.group_delete_command_count.max(0),
                 tr("quick command(s) will be kept and moved to Ungrouped.")
             );
-            let confirm = div()
+            let confirm = settings_style::group(theme)
                 .id("quick-command-group-delete-confirm")
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .flex_none()
-                .w_full()
-                .rounded_md()
-                .bg(theme.window_bg)
-                .border_1()
-                .border_color(theme.critical)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(tr("Delete group?")),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(theme.text_primary)
-                        .child(SharedString::from(view.group_delete_name.as_str())),
-                )
-                .child(
-                    div()
-                        .id("quick-command-group-delete-kept")
-                        .w_full()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(SharedString::from(kept_text)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.critical)
-                        .child(tr("This cannot be undone.")),
-                )
                 .child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
+                        .flex_col()
                         .gap_1()
-                        .flex_none()
                         .w_full()
-                        .child(ShellView::focus_ring_wrap(
-                            text_button(
-                                SharedString::from("quick-command-group-delete-cancel"),
-                                "Cancel",
-                                "Keep this group and its commands.",
-                                theme,
-                                ButtonTone::Neutral,
-                                true,
-                                cancel_delete_quick_command_group_action(),
-                                cx,
-                            ),
+                        .min_w_0()
+                        .px(px(16.0))
+                        .pt(px(16.0))
+                        .pb(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.critical)
+                                .child(tr("Delete group?")),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(view.group_delete_name.as_str())),
+                        )
+                        .child(
+                            div()
+                                .id("quick-command-group-delete-kept")
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_secondary)
+                                .child(SharedString::from(kept_text)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(12.0))
+                                .text_color(theme.critical)
+                                .child(tr("This cannot be undone.")),
+                        ),
+                )
+                .child(
+                    settings_style::form_footer(theme)
+                        .justify_end()
+                        .gap_2()
+                        .px(px(16.0))
+                        .child(form_action_button(
+                            SharedString::from("quick-command-group-delete-cancel"),
+                            "Cancel",
+                            "Keep this group and its commands.",
+                            settings_style::FormButtonTone::Secondary,
                             view.group_delete_focus == QuickDeleteFocus::Cancel,
                             theme,
+                            cancel_delete_quick_command_group_action(),
+                            cx,
                         ))
-                        .child(ShellView::focus_ring_wrap(
-                            text_button(
-                                SharedString::from("quick-command-group-confirm-delete"),
-                                "Delete",
-                                "Delete this group. Its commands are kept and moved to Ungrouped.",
-                                theme,
-                                ButtonTone::Critical,
-                                true,
-                                confirm_delete_quick_command_group_action(),
-                                cx,
-                            ),
+                        .child(form_action_button(
+                            SharedString::from("quick-command-group-confirm-delete"),
+                            "Delete",
+                            "Delete this group. Its commands are kept and moved to Ungrouped.",
+                            settings_style::FormButtonTone::Danger,
                             view.group_delete_focus == QuickDeleteFocus::Delete,
                             theme,
+                            confirm_delete_quick_command_group_action(),
+                            cx,
                         )),
                 );
             body = body.child(confirm);
@@ -2865,19 +2843,15 @@ impl ShellView {
                     .gap_1()
                     .flex_none()
                     .w_full()
-                    .child(ShellView::focus_ring_wrap(
-                        text_button(
-                            SharedString::from("quick-command-move-cancel"),
-                            "Cancel",
-                            "Keep the current group.",
-                            theme,
-                            ButtonTone::Neutral,
-                            true,
-                            cancel_quick_command_move_action(),
-                            cx,
-                        ),
+                    .child(form_action_button(
+                        SharedString::from("quick-command-move-cancel"),
+                        "Cancel",
+                        "Keep the current group.",
+                        settings_style::FormButtonTone::Secondary,
                         move_focus == QuickMoveFocus::Cancel,
                         theme,
+                        cancel_quick_command_move_action(),
+                        cx,
                     )),
             );
             body = body.child(card);

@@ -112,6 +112,7 @@ use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -193,6 +194,8 @@ fn proxies_tr(en: &'static str) -> &'static str {
         "DNS resolution through the proxy. Applies to SOCKS5 only." => {
             "通过代理解析 DNS；仅对 SOCKS5 生效。"
         }
+        "Connection" => "连接",
+        "Configure how sessions connect through a proxy." => "配置会话如何通过代理连接。",
         "New proxy profile draft." => "新建代理配置草稿。",
         // Remove confirmation / blocked warning.
         "Remove this proxy profile? This cannot be undone." => "移除此代理配置？此操作无法撤销。",
@@ -2212,6 +2215,38 @@ fn proxies_button(
     accessibility::with_tooltip(button.child(label.clone()), label, theme)
 }
 
+/// Ink & Paper form action button (30 px, 6 px radius, primary / secondary /
+/// tonal danger) with the same delayed tooltip as the manager buttons.
+#[allow(clippy::too_many_arguments)]
+fn proxies_form_button(
+    id: &'static str,
+    label: SharedString,
+    kind: ProxiesButtonKind,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let tone = match kind {
+        ProxiesButtonKind::Primary => settings_style::FormButtonTone::Primary,
+        ProxiesButtonKind::Secondary => settings_style::FormButtonTone::Secondary,
+        ProxiesButtonKind::Critical => settings_style::FormButtonTone::Danger,
+    };
+    let button = settings_style::form_button(
+        SharedString::from(id),
+        label.clone(),
+        label.clone(),
+        tone,
+        focused,
+        enabled,
+        theme,
+        cx,
+        on_click,
+    );
+    accessibility::with_tooltip(button, label, theme)
+}
+
 /// Square icon-only toolbar button (icon + localized tooltip / aria label).
 /// The manager toolbar only carries global/create actions; row-level actions
 /// live in the right-click context menu.
@@ -2465,15 +2500,21 @@ fn proxies_error_line(text: &str, theme: &Theme) -> Div {
         )
 }
 
-fn proxies_hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .whitespace_normal()
-        .flex_none()
-        .text_xs()
-        .text_color(theme.text_muted)
-        .child(text.into())
+/// Non-layout row focus frame: the 1 px `focus_ring` overlays the shared row
+/// so focusing never shifts its padding or width.
+fn proxies_focus_frame(focused: bool, theme: &Theme, content: impl IntoElement) -> Div {
+    div().relative().w_full().flex_none().child(content).child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(settings_style::FORM_RADIUS))
+            .border_1()
+            .border_color(if focused {
+                theme.focus_ring
+            } else {
+                theme.focus_ring.alpha(0.0)
+            }),
+    )
 }
 
 fn proxies_scrim(
@@ -2602,7 +2643,7 @@ fn proxies_editor_feedback(
         .w_full()
         .min_w_0()
         .flex_none()
-        .px_5()
+        .px(px(settings_style::FORM_PAGE_PAD_X))
         .pb_2();
     if let Some(error) = content.error.as_deref() {
         block = block.child(proxies_error_line(error, theme));
@@ -4279,6 +4320,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pending = self.proxies.pending.is_some();
+        let tool_window = self.tool_kind.is_some();
         let title = if view.editor_is_new {
             proxies_tr("New Proxy")
         } else {
@@ -4298,69 +4340,102 @@ impl ShellView {
         } else {
             proxies_tr("Optional")
         };
-        let mut form = div()
-            .id("proxies-editor-form")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .px_5()
-            .pb_3()
-            .child(self.proxies_form_field(
-                "proxies-editor-name",
-                proxies_tr("Name"),
-                "e.g. Corp SOCKS",
-                false,
-                ProxiesEditorFocus::Name,
-                theme,
-                cx,
-            ))
+        let name_row = self.proxies_form_field(
+            "proxies-editor-name",
+            proxies_tr("Name"),
+            "e.g. Corp SOCKS",
+            false,
+            ProxiesEditorFocus::Name,
+            theme,
+            cx,
+        );
+        let host_row = self.proxies_form_field(
+            "proxies-editor-host",
+            proxies_tr("Host"),
+            "127.0.0.1",
+            false,
+            ProxiesEditorFocus::Host,
+            theme,
+            cx,
+        );
+        let port_row = self.proxies_form_field(
+            "proxies-editor-port",
+            proxies_tr("Port"),
+            "1080",
+            false,
+            ProxiesEditorFocus::Port,
+            theme,
+            cx,
+        );
+        let username_row = self.proxies_form_field(
+            "proxies-editor-username",
+            proxies_tr("Username"),
+            "Optional",
+            false,
+            ProxiesEditorFocus::Username,
+            theme,
+            cx,
+        );
+        let connection = settings_style::group(theme)
+            .child(name_row)
+            .child(settings_style::divider(theme))
             .child(self.proxies_protocol_row(view, theme, cx))
-            .child(self.proxies_form_field(
-                "proxies-editor-host",
-                proxies_tr("Host"),
-                "127.0.0.1",
-                false,
-                ProxiesEditorFocus::Host,
-                theme,
-                cx,
-            ))
-            .child(self.proxies_form_field(
-                "proxies-editor-port",
-                proxies_tr("Port"),
-                "1080",
-                false,
-                ProxiesEditorFocus::Port,
-                theme,
-                cx,
-            ))
-            .child(self.proxies_form_field(
-                "proxies-editor-username",
-                proxies_tr("Username"),
-                "Optional",
-                false,
-                ProxiesEditorFocus::Username,
-                theme,
-                cx,
-            ))
+            .child(settings_style::divider(theme))
+            .child(host_row)
+            .child(settings_style::divider(theme))
+            .child(port_row)
+            .child(settings_style::divider(theme))
+            .child(self.proxies_dns_row(view, theme, cx));
+        let authentication = settings_style::group(theme)
+            .child(username_row)
+            .child(settings_style::divider(theme))
             .child(self.proxies_form_field_password(
                 password_placeholder,
                 &password_value,
                 self.proxies.password_caret,
+                view.editor_password_stored,
                 theme,
                 cx,
             ));
-        if view.editor_password_stored {
-            form = form.child(proxies_hint(
-                proxies_tr(
-                    "A saved password exists for this profile. Leave the field empty to keep it.",
-                ),
+        let body = settings_style::form_content_body("proxies-editor-body")
+            .child(settings_style::form_section(
+                proxies_tr("Connection"),
+                "",
+                connection,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                proxies_tr("Authentication"),
+                "",
+                authentication,
                 theme,
             ));
+        let mut header_row = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .flex_none()
+            .w_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(settings_style::form_page_header(
+                        title,
+                        proxies_tr("Configure how sessions connect through a proxy."),
+                        theme,
+                    )),
+            );
+        if !tool_window {
+            header_row = header_row.child(
+                div()
+                    .flex_none()
+                    .pt(px(24.0))
+                    .pr(px(settings_style::FORM_PAGE_PAD_X))
+                    .child(close),
+            );
         }
-        form = form.child(self.proxies_dns_row(view, theme, cx));
-        let cancel = proxies_button(
+        let cancel = proxies_form_button(
             "proxies-editor-cancel",
             SharedString::from(proxies_tr("Cancel")),
             ProxiesButtonKind::Secondary,
@@ -4370,7 +4445,7 @@ impl ShellView {
             cx,
             |this, window, cx| this.proxies_cancel_editor(window, cx),
         );
-        let save = proxies_button(
+        let save = proxies_form_button(
             "proxies-editor-save",
             SharedString::from(proxies_tr("Save")),
             ProxiesButtonKind::Primary,
@@ -4380,6 +4455,20 @@ impl ShellView {
             cx,
             |this, window, cx| this.proxies_submit_editor(window, cx),
         );
+        let footer = settings_style::form_footer(theme)
+            .id("proxies-editor-footer")
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .flex_none()
+                    .child(cancel)
+                    .child(save),
+            );
         let mut card = div()
             .id("proxies-editor-card")
             .role(Role::Dialog)
@@ -4415,63 +4504,24 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .child(proxies_sublayer_header(
-                title,
-                Some(proxies_tr(if view.editor_is_new {
-                    "New proxy profile draft."
-                } else {
-                    "Editing the managed proxy profile."
-                })),
-                self.tool_kind.is_some(),
-                self.tool_kind.is_none().then_some(close),
-                theme,
-            ))
-            .child(
-                div()
-                    .id("proxies-editor-body")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(form),
-            );
+            .child(header_row)
+            .child(body);
         // BUG-14-B: feedback (Host save error / test hint / test result) is a
         // flex_none sibling OUTSIDE the scrolling form/body, directly above
-        // the footer divider. The body (flex_1 + min_h_0) shrinks and scrolls;
-        // the error line always reserves its full height and stays visible at
-        // the fixed 640×440 card size.
+        // the footer. The body (flex_1 + min_h_0) shrinks and scrolls; the
+        // error line always reserves its full height and stays visible at the
+        // fixed 640×440 card size.
         if let Some(feedback) =
             proxies_editor_feedback(view, self.proxies.inline_error.as_deref(), theme)
         {
             card = card.child(feedback);
         }
-        card.child(
-            div()
-                .id("proxies-editor-footer-divider")
-                .flex_none()
-                .w_full()
-                .h(px(1.0))
-                .bg(theme.border),
-        )
-        .child(
-            div()
-                .id("proxies-editor-footer")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .w_full()
-                .px_5()
-                .py_3()
-                .child(cancel)
-                .child(save),
-        )
+        card.child(footer)
     }
 
-    /// One labeled single-line editor field. Keyboard input is routed by the
-    /// modal key handler to `self.proxies.editor_focus`; clicking sets focus.
+    /// One labeled single-line editor field (Ink & Paper value row: 13 px
+    /// label, 32 px input). Keyboard input is routed by the modal key handler
+    /// to `self.proxies.editor_focus`; clicking sets focus.
     #[allow(clippy::too_many_arguments)]
     fn proxies_form_field(
         &self,
@@ -4498,19 +4548,27 @@ impl ShellView {
             placeholder,
             masked,
             focus_target,
+            "",
             theme,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn proxies_form_field_password(
         &self,
         placeholder: &'static str,
         bullets: &str,
         caret: Caret,
+        password_stored: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
+        let description = if password_stored {
+            proxies_tr("Leave empty to keep saved password")
+        } else {
+            ""
+        };
         self.proxies_form_field_inner(
             "proxies-editor-password",
             proxies_tr("Password"),
@@ -4519,6 +4577,7 @@ impl ShellView {
             placeholder,
             true,
             ProxiesEditorFocus::Password,
+            description,
             theme,
             cx,
         )
@@ -4534,11 +4593,12 @@ impl ShellView {
         placeholder: &'static str,
         masked: bool,
         focus_target: ProxiesEditorFocus,
+        description: &'static str,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
         let focused = self.proxies.editor_focus == focus_target;
-        let mut input = div()
+        let mut input = settings_style::form_control_surface(theme, focused)
             .id(id)
             .role(Role::TextInput)
             .aria_label(label)
@@ -4549,22 +4609,6 @@ impl ShellView {
             input = input.aria_value(SharedString::from(value.to_owned()));
         }
         let mut input = input
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .flex_1()
-            .min_w_0()
-            .h(px(32.0))
-            .px_3()
-            .rounded_md()
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.border
-            })
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -4572,36 +4616,35 @@ impl ShellView {
                     cx.stop_propagation();
                     this.proxies_focus_editor(focus_target, cx);
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if this.proxies.pending.is_none() {
+                        this.proxies.editor_focus = focus_target;
+                    }
+                    this.open_text_context_menu(
+                        crate::view::text_context_menu::TextMenuTarget::ProxiesField,
+                        ev.position.x.as_f32(),
+                        ev.position.y.as_f32(),
+                        cx,
+                    );
+                }),
             );
-        // Right-click focuses the field first, then opens the shared text-field
-        // menu for it (task-89). Caps report the masked password so the menu's
-        // Cut / Copy stay disabled; synthetic Ctrl+A/C/X/V route to the same
-        // shared text_edit model.
-        input = input.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-                if this.proxies.pending.is_none() {
-                    this.proxies.editor_focus = focus_target;
-                }
-                this.open_text_context_menu(
-                    crate::view::text_context_menu::TextMenuTarget::ProxiesField,
-                    ev.position.x.as_f32(),
-                    ev.position.y.as_f32(),
-                    cx,
-                );
-            }),
-        );
         // Stage F / task-4: a focused empty field keeps its caret row while an
         // inline IME preedit is painted, so composing text is visible.
         let painting_preedit = super::ime_preedit::is_painting();
         if value.is_empty() && !(focused && painting_preedit) {
+            if focused {
+                input = input.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
+            }
             input = input.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_muted)
                     .child(placeholder),
             );
@@ -4609,52 +4652,32 @@ impl ShellView {
             // Focused non-empty field: shared text_edit paint row (masked
             // bullets for the password, plaintext otherwise) with the selection
             // wash and a 1px caret at the real char-indexed caret position.
-            input = input.child(
-                text_edit::line_with_caret(
-                    value,
-                    caret,
-                    14.0,
-                    theme.text_primary,
-                    theme.accent,
-                    theme.accent.opacity(0.32),
-                )
-                .font_family("Consolas"),
-            );
+            input = input.child(text_edit::line_with_caret(
+                value,
+                caret,
+                13.0,
+                theme.text_primary,
+                theme.accent,
+                theme.accent.opacity(0.32),
+            ));
         } else {
             input = input.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family("Consolas")
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_primary)
                     .child(SharedString::from(value.to_owned())),
             );
         }
-        if focused && value.is_empty() {
-            input = input.child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(theme.accent));
-        }
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .w(px(92.0))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(label),
-            )
-            .child(input)
+        let row = settings_style::input_row(label, description, false, input, false, theme);
+        proxies_focus_frame(focused, theme, row)
     }
 
-    /// Protocol chooser row: four Host protocol indices as chips. Left/Right
-    /// (keyboard) or a chip click dispatches `select_proxy_editor_protocol([i])`.
+    /// Protocol chooser row: four Host protocol indices as 32 px segmented
+    /// chips. Left/Right (keyboard) or a chip click dispatches
+    /// `select_proxy_editor_protocol([i])`.
     fn proxies_protocol_row(
         &self,
         view: &ProxiesView,
@@ -4666,9 +4689,10 @@ impl ShellView {
         let mut chips = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap_1()
-            .flex_1()
+            .gap_1p5()
+            .w_full()
             .min_w_0();
         for (index, label) in PROXIES_PROTOCOLS.iter().enumerate() {
             let index_i32 = index as i32;
@@ -4683,25 +4707,33 @@ impl ShellView {
                 )))
                 .aria_selected(selected)
                 .flex_none()
-                .h(px(28.0))
-                .px_2p5()
+                .h(px(settings_style::FORM_CONTROL_H))
+                .px(px(10.0))
                 .flex()
                 .items_center()
-                .rounded_md()
+                .justify_center()
+                .rounded(px(settings_style::FORM_RADIUS))
                 .border_1()
-                .text_size(px(11.5))
-                .font_family("Consolas")
+                .text_size(px(13.0))
                 .cursor_pointer()
                 .when(selected, |el| {
-                    el.bg(theme.accent)
-                        .text_color(theme.accent_text)
+                    el.bg(theme.accent_soft)
+                        .text_color(theme.text_primary)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .border_color(theme.accent)
+                        .border_color(if focused {
+                            theme.focus_ring
+                        } else {
+                            theme.accent
+                        })
                 })
                 .when(!selected, |el| {
                     el.bg(theme.control_bg)
                         .text_color(theme.text_secondary)
-                        .border_color(theme.border)
+                        .border_color(if focused {
+                            theme.focus_ring
+                        } else {
+                            theme.border
+                        })
                 })
                 .hover(move |style| {
                     if selected {
@@ -4722,42 +4754,16 @@ impl ShellView {
                 .child(*label);
             chips = chips.child(chip);
         }
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .w(px(92.0))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(proxies_tr("Protocol")),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if focused {
-                        theme.focus_ring
-                    } else {
-                        theme.overlay_bg
-                    })
-                    .p_0p5()
-                    .child(chips),
-            )
+        let row = settings_style::input_row(proxies_tr("Protocol"), "", false, chips, false, theme);
+        proxies_focus_frame(focused, theme, row)
     }
 
-    /// DNS-by-proxy toggle row (`toggle_proxy_editor_dns`).
+    /// DNS-by-proxy toggle row (`toggle_proxy_editor_dns`): whole-row switch
+    /// with the short SOCKS5 note under the label.
     fn proxies_dns_row(&self, view: &ProxiesView, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let focused = self.proxies.editor_focus == ProxiesEditorFocus::Dns;
         let on = view.editor_dns_by_proxy;
-        let toggle = div()
+        let row = div()
             .id("proxies-editor-dns")
             // E4c: selectable On/Off toggle -> ListItem (UIA SelectionItem
             // Select / RemoveFromSelection dispatch the real click).
@@ -4774,23 +4780,14 @@ impl ShellView {
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .h(px(28.0))
-            .px_3()
-            .rounded_md()
-            .border_1()
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.border
-            })
-            .bg(if on {
-                theme.accent_soft
-            } else {
-                theme.control_bg
-            })
+            .justify_between()
+            .gap_4()
+            .w_full()
+            .flex_none()
+            .px(px(16.0))
+            .py_2p5()
             .cursor_pointer()
-            .hover(move |style| style.bg(theme.control_hover_bg))
+            .hover(move |style| style.bg(theme.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| {
@@ -4800,57 +4797,29 @@ impl ShellView {
             )
             .child(
                 div()
-                    .w(px(28.0))
-                    .h(px(14.0))
                     .flex()
-                    .items_center()
-                    .rounded_full()
-                    .bg(if on { theme.accent } else { theme.border })
+                    .flex_col()
+                    .gap_0p5()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .size(px(10.0))
-                            .rounded_full()
-                            .bg(theme.overlay_bg)
-                            .when(on, |el| el.ml(px(15.0))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(if on {
-                        theme.accent
-                    } else {
-                        theme.text_secondary
-                    })
-                    .child(proxies_tr(if on { "On" } else { "Off" })),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .w_full()
-                    .child(
-                        div()
-                            .w(px(92.0))
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme.text_muted)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
                             .child(proxies_tr("DNS via proxy")),
                     )
-                    .child(toggle),
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(proxies_tr(
+                                "DNS resolution through the proxy. Applies to SOCKS5 only.",
+                            )),
+                    ),
             )
-            .child(div().pl(px(104.0)).child(proxies_hint(
-                proxies_tr("DNS resolution through the proxy. Applies to SOCKS5 only."),
-                theme,
-            )))
+            .child(settings_style::switch_control(theme, on));
+        proxies_focus_frame(focused, theme, row)
     }
 }
 
@@ -7356,7 +7325,6 @@ mod tests {
                 "fn proxies_editor_card(",
                 "Cannot Remove Proxy",
             ),
-            ("fn proxies_editor_card(", "fn proxies_form_field(", "title"),
         ] {
             let start = source.find(fn_name).expect("card fn");
             let end = source[start..].find(next_fn).expect("next fn after card") + start;
@@ -7370,6 +7338,20 @@ mod tests {
                 "{fn_name} must keep the localized title {title}"
             );
         }
+        // The proxy editor is now a shared Ink & Paper form page: 20 px page
+        // header + one-line description (no compact sub-layer title row).
+        let editor_start = source
+            .find("fn proxies_editor_card(")
+            .expect("editor card fn");
+        let editor_end = source[editor_start..]
+            .find("fn proxies_form_field(")
+            .expect("next fn after editor card")
+            + editor_start;
+        let editor = &source[editor_start..editor_end];
+        assert!(editor.contains("settings_style::form_page_header("));
+        assert!(editor.contains("proxies_tr(\"New Proxy\")"));
+        assert!(editor.contains("proxies_tr(\"Edit Proxy\")"));
+        assert!(!editor.contains("proxies_sublayer_header("));
         let card_start = source
             .find("fn proxies_manager_card(")
             .expect("manager card fn");
@@ -7502,26 +7484,29 @@ mod tests {
             + card_start;
         let card = &source[card_start..card_end];
         let body_at = card
-            .find(".id(\"proxies-editor-body\")")
-            .expect("scrolling body id");
+            .find("form_content_body(\"proxies-editor-body\")")
+            .expect("scrolling body");
         let feedback_at = card
             .find(".child(feedback)")
             .expect("feedback slot is attached to the card");
-        let divider_at = card
-            .find(".id(\"proxies-editor-footer-divider\")")
-            .expect("footer divider id");
-        let footer_at = card
-            .find(".id(\"proxies-editor-footer\")")
-            .expect("footer id");
+        assert!(card.contains(".id(\"proxies-editor-footer\")"));
+        let footer_at = card.rfind(".child(footer)").expect("footer attached last");
         assert!(
             body_at < feedback_at,
             "feedback must come after the scrolling body so it is outside the form"
         );
         assert!(
-            feedback_at < divider_at,
-            "feedback must sit directly above the footer divider"
+            feedback_at < footer_at,
+            "feedback must sit directly above the footer (whose top hairline is the divider)"
         );
-        assert!(divider_at < footer_at, "divider must be above the buttons");
+        assert!(
+            card.contains("form_footer(theme)"),
+            "the editor footer must use the shared form footer"
+        );
+        assert!(
+            !card.contains("proxies-editor-footer-divider"),
+            "the shared form footer owns the top divider (no separate divider row)"
+        );
         assert!(
             !card.contains("proxies_error_line("),
             "the editor card/form must not build its own inline error line"

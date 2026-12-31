@@ -8,16 +8,20 @@
 //!
 //! * the modal consent overlay (`mcp_consent_visible`): shows the requesting
 //!   agent harness (name + icon), the exact target session, what allowing
-//!   grants, and the Host-projected reuse/timeout policy. Safe default focus is
-//!   **Reject**; Esc or a scrim click rejects, Enter/Space only activate the
-//!   focused button (so Enter never grants by default), and Tab/Shift+Tab walk
-//!   Reject ↔ Allow. There is no "Don't ask again" checkbox: approval reuse is
-//!   session-scoped and governed by the Host policy. Granting sends the real
-//!   Host `resolve_mcp_consent([accept, false])` call; the dialog stays until
-//!   the Host projection drops `mcp_consent_visible`.
+//!   grants, and the Host-projected reuse/timeout policy on the shared Ink &
+//!   Paper floating card (`view::dialog_style`): 12px radius, `overlay_bg`,
+//!   `menu_border`, soft shadow, 24px padding, 34px agent badge, 19px title
+//!   and 30px Reject/Allow actions. Safe default focus is **Reject**; Esc or a
+//!   scrim click rejects, Enter/Space only activate the focused button (so
+//!   Enter never grants by default), and Tab/Shift+Tab walk Reject ↔ Allow.
+//!   There is no "Don't ask again" checkbox: approval reuse is session-scoped
+//!   and governed by the Host policy. Granting sends the real Host
+//!   `resolve_mcp_consent([accept, false])` call; the dialog stays until the
+//!   Host projection drops `mcp_consent_visible`.
 //! * the status-bar "{agent} controlling — Exit" chip (`mcp_controlling`): a
-//!   real button (also a chrome-ring stop so F6 + Enter exits without a mouse)
-//!   that sends the Host `exit_mcp_control` call.
+//!   22px neutral pill (14px avatar, close glyph, `focus_ring` when focused)
+//!   that is a real button (also a chrome-ring stop so F6 + Enter exits without
+//!   a mouse) and sends the Host `exit_mcp_control` call.
 //! * the static terminal-workspace control indicator: a restrained top accent
 //!   line plus a small top-right badge with the agent avatar/name. It is purely
 //!   visual and pointer-transparent (single pane and split workspace); no
@@ -35,8 +39,10 @@ use gpui::{
 use crate::assets;
 
 use super::accessibility;
+use super::dialog_style;
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::theme::Theme;
@@ -413,10 +419,41 @@ fn agent_avatar(theme: &Theme, agent_icon: &str, size: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// 34px rounded agent badge for the consent header: the Host-projected avatar
+/// (decoded data-URI/raw base64 image, known embedded icon or the `code`
+/// fallback) on the accent-soft tile shared with the accent tone of
+/// [`dialog_style::header_badge`]. Decoded images stay cached per thread.
+fn consent_agent_badge(theme: &Theme, agent_icon: &str) -> AnyElement {
+    let inner: AnyElement = if let Some(image) = decoded_agent_image(agent_icon) {
+        img(image)
+            .size_full()
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        icons::icon(embedded_agent_icon_name(agent_icon), 16.0, theme.accent).into_any_element()
+    };
+    div()
+        .flex_none()
+        .size(px(34.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(theme.accent.opacity(0.28))
+        .bg(theme.accent_soft)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+        .into_any_element()
+}
+
 /// Modal Host-driven MCP consent dialog, painted last in the main window so it
-/// covers every other overlay. Left-click on the scrim takes the same safe
-/// path as Esc (Reject); right/middle clicks and wheel input are swallowed.
-/// The caller gates on `state.mcp_consent_visible`.
+/// covers every other overlay. Rendered as the shared Ink & Paper floating card
+/// (`dialog_style::modal_card`: 12px radius, `overlay_bg`, `menu_border`,
+/// `shadow_lg`, 24px padding) with a 34px agent badge, a 19px title, a 32px
+/// target-session field and 30px Reject/Allow actions. Left-click on the scrim
+/// takes the same safe path as Esc (Reject); right/middle clicks and wheel
+/// input are swallowed. The caller gates on `state.mcp_consent_visible`.
 pub fn consent_overlay(
     theme: &Theme,
     ui: &McpConsentUi,
@@ -431,113 +468,21 @@ pub fn consent_overlay(
     let target_title = consent_target_title(presentation.target_title);
     let target_detail = consent_target_detail(presentation.target_detail);
 
-    let identity = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .child(agent_avatar(theme, presentation.agent_icon, 28.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(SharedString::from(agent_name)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(consent_kind_label(presentation.kind)),
-                ),
-        );
-
-    let target = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .w_full()
-        .p_3()
-        .rounded_md()
-        .bg(theme.control_bg)
-        .border_1()
-        .border_color(theme.border)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(SharedString::from(target_title)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .child(SharedString::from(target_detail)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.text_muted)
-                .child(i18n::t("This approval applies to this session only.")),
-        );
-
-    let capabilities = div()
-        .w_full()
-        .text_xs()
-        .text_color(theme.text_secondary)
-        .child(i18n::t(
-            "While allowed, the agent can view this terminal, type keys, and transfer files. It cannot fill passwords, confirm host keys, or control other sessions.",
-        ));
-
-    let mut rules = div().flex().flex_col().gap_1().w_full();
-    for rule in consent_rules(presentation) {
-        rules = rules.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child("•"),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(SharedString::from(rule)),
-                ),
-        );
-    }
-
-    // "Reject" is a quiet secondary button; "Allow" is the accent action. Both
-    // stop propagation so the card's listener does not also see the press.
-    let reject_button = div()
-        .id("mcp-consent-reject")
+    // Header: 34px agent badge + 19px title + `{agent} · {kind}` line, plus a
+    // 24px ghost close on the right. Closing takes the same safe path as
+    // Reject; it is mouse-only, so Tab still only walks Reject ↔ Allow.
+    let close_button = div()
+        .id("mcp-consent-close")
         .role(Role::Button)
-        .aria_label(i18n::t("Reject"))
-        .h(px(28.0))
+        .aria_label(i18n::t("Reject this request"))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .px_3()
-        .rounded_md()
+        .size(px(24.0))
+        .rounded(px(6.0))
         .cursor_pointer()
-        .bg(theme.control_bg)
-        .text_xs()
-        .text_color(theme.text_secondary)
+        .text_color(theme.text_muted)
         .hover(|style| {
             style
                 .bg(theme.control_hover_bg)
@@ -551,73 +496,169 @@ pub fn consent_overlay(
                 this.mcp_consent_submit(false, window, cx);
             }),
         )
-        .child(i18n::t("Reject"));
+        .child(icons::icon("close", 14.0, theme.text_muted));
+    let close_button =
+        accessibility::with_tooltip(close_button, i18n::t("Reject this request"), theme);
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .w_full()
+        .min_w_0()
+        .child(consent_agent_badge(theme, presentation.agent_icon))
+        .child(dialog_style::header_text(
+            title,
+            format!("{agent_name} · {}", consent_kind_label(presentation.kind)),
+            theme,
+        ))
+        .child(close_button);
+
+    // Target session: the shared 32px read-only control surface. Empty Host
+    // values fall back to the localized defaults above.
+    let target_field = settings_style::form_control_surface(theme, false)
+        .child(icons::icon("terminal", 14.0, theme.text_muted))
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(200.0))
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(SharedString::from(target_title)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(target_detail)),
+        );
+    let target = div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_secondary)
+                .child(i18n::t("Target session")),
+        )
+        .child(target_field);
+
+    // Capability boundary + Host reuse/timeout policy share one quiet group.
+    let capabilities = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .child(
+            div()
+                .flex_none()
+                .mt(px(2.0))
+                .child(icons::icon("shield", 14.0, theme.text_muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .text_color(theme.text_secondary)
+                .child(i18n::t(
+                    "While allowed, the agent can view this terminal, type keys, and transfer files. It cannot fill passwords, confirm host keys, or control other sessions.",
+                )),
+        );
+
+    let mut rules = div().flex().flex_col().gap_1().w_full();
+    for rule in consent_rules(presentation) {
+        rules = rules.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_1p5()
+                .w_full()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child("•"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(rule)),
+                ),
+        );
+    }
+
+    let info_group = settings_style::group(theme)
+        .p(px(12.0))
+        .gap_2()
+        .child(capabilities)
+        .child(settings_style::divider(theme))
+        .child(rules);
+
+    // "Reject" is the quiet tonal secondary action; "Allow" is the accent
+    // primary. Both reuse the shared 30px `form_button` (6px radius, 13px
+    // semibold, focus ring on the border) and keep the 2s duplicate-submit
+    // guard in `mcp_consent_submit`; while a decision is in flight they only
+    // dim, so a failed Host call can never strand the dialog.
+    let reject_button = settings_style::form_button(
+        SharedString::from("mcp-consent-reject"),
+        i18n::t("Reject"),
+        i18n::t("Reject"),
+        settings_style::FormButtonTone::Secondary,
+        focus == McpConsentFocus::Reject,
+        true,
+        theme,
+        cx,
+        |this, window, cx| this.mcp_consent_submit(false, window, cx),
+    )
+    .when(submitting, |el| el.opacity(0.6));
     let reject_button =
         accessibility::with_tooltip(reject_button, i18n::t("Reject this request"), theme);
 
-    let allow_button = div()
-        .id("mcp-consent-allow")
-        .role(Role::Button)
-        .aria_label(i18n::t("Allow"))
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(theme.accent)
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.accent_text)
-        .hover(|style| style.bg(theme.accent_hover))
-        .when(submitting, |el| el.opacity(0.6))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.mcp_consent_submit(true, window, cx);
-            }),
-        )
-        .child(i18n::t("Allow"));
+    let allow_button = settings_style::form_button(
+        SharedString::from("mcp-consent-allow"),
+        i18n::t("Allow"),
+        i18n::t("Allow"),
+        settings_style::FormButtonTone::Primary,
+        focus == McpConsentFocus::Allow,
+        true,
+        theme,
+        cx,
+        |this, window, cx| this.mcp_consent_submit(true, window, cx),
+    )
+    .when(submitting, |el| el.opacity(0.6));
     let allow_button =
         accessibility::with_tooltip(allow_button, i18n::t("Allow for this session"), theme);
 
-    let footer = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .w_full()
-        .child(div().flex_1())
-        .child(ShellView::focus_ring_wrap(
-            reject_button,
-            focus == McpConsentFocus::Reject,
-            theme,
-        ))
-        .child(ShellView::focus_ring_wrap(
-            allow_button,
-            focus == McpConsentFocus::Allow,
-            theme,
-        ));
+    let footer = dialog_style::modal_actions()
+        .child(reject_button)
+        .child(allow_button);
 
-    let card = div()
+    let card = dialog_style::modal_card(theme)
         .id("mcp-consent-card")
         .role(Role::Dialog)
         .aria_label(title)
         .occlude()
-        .flex()
-        .flex_col()
-        .gap_3()
         .w(px(500.0))
         .max_w_full()
-        .p_4()
-        .rounded_lg()
-        .bg(theme.overlay_bg)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_lg()
+        .p(px(dialog_style::DIALOG_PAD))
+        .gap_4()
         // Clicks inside the card never count as a scrim click (which rejects).
         .on_mouse_down(
             MouseButton::Left,
@@ -631,17 +672,9 @@ pub fn consent_overlay(
             MouseButton::Middle,
             cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
         )
-        .child(identity)
-        .child(
-            div()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(title),
-        )
+        .child(header)
         .child(target)
-        .child(capabilities)
-        .child(rules)
+        .child(info_group)
         .child(footer);
 
     div()
@@ -676,9 +709,11 @@ pub fn consent_overlay(
 
 /// Status-bar chip while AI holds MCP control. The whole chip is a button that
 /// sends the real Host `exit_mcp_control` call; it is also a chrome-ring stop
-/// (`ChromeStop::StatusMcpExit`), so F6 + Enter exits via keyboard. The chip is
-/// intentionally quiet: a neutral surface, hairline border, small agent avatar
-/// and a close glyph (no accent wash or accent border).
+/// (`ChromeStop::StatusMcpExit`), so F6 + Enter exits via keyboard. It follows
+/// the §24 status-bar language: a 22px neutral pill (`control_bg` + hairline
+/// border, `focus_ring` when focused) with a 14px agent avatar, the
+/// `{agent} is controlling — Exit` label and a trailing close glyph (no accent
+/// wash or accent border).
 pub fn status_bar_chip(
     theme: &Theme,
     focused: bool,
@@ -695,11 +730,11 @@ pub fn status_bar_chip(
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
+        .gap_1p5()
         .flex_none()
-        .h(px(20.0))
-        .px_2()
-        .rounded_sm()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded_full()
         .border_1()
         .border_color(if focused {
             theme.focus_ring
@@ -707,7 +742,7 @@ pub fn status_bar_chip(
             theme.border
         })
         .bg(theme.control_bg)
-        .text_xs()
+        .text_size(px(11.5))
         .text_color(theme.text_secondary)
         .cursor_pointer()
         .hover(|style| {
@@ -731,7 +766,7 @@ pub fn status_bar_chip(
         )
         .child(agent_avatar(theme, agent_icon, 14.0))
         .child(SharedString::from(label))
-        .child(icons::icon("close", 11.0, theme.text_secondary));
+        .child(icons::icon("close", 12.0, theme.text_secondary));
     accessibility::with_tooltip(chip, aria, theme)
 }
 

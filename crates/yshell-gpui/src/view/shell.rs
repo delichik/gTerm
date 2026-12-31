@@ -53,6 +53,7 @@ use gpui::{
 use super::accessibility;
 use super::auth_dialogs::AuthDialogsState;
 use super::dataflow;
+use super::dialog_style;
 use super::dock_resize::{
     DockResizeSide, ResizeHandleKey, SplitResizeDrag, SplitResizeGeometry, SplitResizeSide,
     DOCK_HANDLE_THICKNESS, HANDLE_FADE_MS, RESIZE_HANDLE_LINE_THICKNESS, SPLIT_HANDLE_THICKNESS,
@@ -1215,9 +1216,9 @@ impl Render for SessionDragPreview {
 }
 
 /// Height of the in-window menu bar (below the native titlebar).
-const MENU_BAR_H: f32 = 30.0;
+const MENU_BAR_H: f32 = 34.0;
 /// Height of the full-window connection toolbar directly below the menu bar.
-const CONNECTION_TOOLBAR_H: f32 = 36.0;
+const CONNECTION_TOOLBAR_H: f32 = 42.0;
 
 /// One row in a D40 left/right tool stripe, in top-to-bottom paint order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1274,8 +1275,8 @@ const SHELL_ROOT_REGION_ORDER: [ShellRootRegion; 4] = [
 /// and whether the five fixed actions must switch to icon-only labels. Side
 /// docks are below the toolbar now, so they never reduce this width.
 fn connection_toolbar_layout(viewport_width: f32) -> (f32, bool) {
-    let available = (viewport_width - 16.0).max(0.0);
-    (available, available < 540.0)
+    let available = (viewport_width - 20.0).max(0.0);
+    (available, available < 536.0)
 }
 
 /// Maximum painted height of a scrollable popup menu (Character Encoding /
@@ -8154,7 +8155,7 @@ impl ShellView {
             .role(Role::TextInput)
             .flex_1()
             .min_w_0()
-            .h(px(28.0))
+            .h(px(30.0))
             .flex()
             .flex_row()
             .items_center()
@@ -8235,9 +8236,9 @@ impl ShellView {
             .flex()
             .items_center()
             .justify_center()
-            .px_3()
-            .rounded_md()
-            .text_xs()
+            .px(px(14.0))
+            .rounded(px(6.0))
+            .text_size(px(13.0))
             .bg(if send_enabled {
                 theme.accent
             } else {
@@ -8321,16 +8322,29 @@ impl ShellView {
             .flex_row()
             .items_center()
             .flex_wrap()
-            .gap_1()
+            .gap_1p5()
             .flex_none()
             .w_full()
             .min_h(px(CONNECTION_TOOLBAR_H))
-            .px(px(8.0))
-            .py(px(4.0))
-            .bg(theme.surface_bg)
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(theme.window_bg)
             .border_b_1()
             .border_color(theme.border);
         for action in ConnectionToolbarAction::ALL {
+            if matches!(
+                action,
+                ConnectionToolbarAction::Disconnect | ConnectionToolbarAction::Encoding
+            ) {
+                bar = bar.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mx(px(2.0))
+                        .bg(theme.border),
+                );
+            }
             let is_focused = matches!(
                 focused,
                 Some(accessibility::ChromeStop::Toolbar(stop)) if *stop == action
@@ -8362,6 +8376,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let enabled = action.enabled(state);
+        let is_primary = action == ConnectionToolbarAction::NewConnection;
         // The Encoding trigger shows the Host-projected current encoding
         // (e.g. UTF-8), not a fixed label. Disabled keeps the same current
         // encoding text as a placeholder and appends the disabled reason to
@@ -8402,7 +8417,7 @@ impl ShellView {
             .aria_label(SharedString::from(aria_label))
             .aria_disabled(!enabled)
             .relative()
-            .h(px(28.0))
+            .h(px(30.0))
             .flex_none()
             .flex()
             .flex_row()
@@ -8410,30 +8425,52 @@ impl ShellView {
             .justify_center()
             .gap_1()
             .when(compact, |el| el.px_1())
-            .when(!compact, |el| el.px_2())
-            .rounded_md()
+            .when(!compact, |el| el.px(px(10.0)))
+            .rounded(px(7.0))
             .border_1()
             .border_color(if focused {
                 theme.focus_ring
+            } else if is_primary && enabled {
+                theme.accent.opacity(0.30)
             } else {
                 rgba(0x00000000)
             })
             .when(focused, |el| el.bg(theme.selection_bg))
+            .when(!focused && is_primary && enabled, |el| {
+                el.bg(theme.accent_soft)
+            })
             .text_color(if enabled {
-                theme.text_secondary
+                if is_primary {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }
             } else {
                 theme.text_disabled
             })
             .when(enabled, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                let el = el.cursor_pointer();
+                if is_primary {
+                    el.hover(|style| style.bg(theme.accent_soft))
+                } else {
+                    el.hover(|style| {
+                        style
+                            .bg(theme.surface_bg)
+                            .border_color(theme.border)
+                            .text_color(theme.text_primary)
+                    })
+                }
             })
             .when(!enabled, |el| el.cursor_not_allowed().opacity(0.55))
             .child(icons::icon(
                 action.icon(),
                 icons::ICON_MD,
                 if enabled {
-                    theme.text_secondary
+                    if is_primary {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    }
                 } else {
                     theme.text_disabled
                 },
@@ -8593,13 +8630,13 @@ impl ShellView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
-                .h(px(26.0))
+                .gap_1p5()
+                .h(px(30.0))
                 .max_w(px(metrics::TAB_MAX_W))
                 .flex_none()
-                .pl_2()
-                .pr_1()
-                .rounded_md()
+                .pl(px(10.0))
+                .pr(px(4.0))
+                .rounded(px(8.0))
                 .border_1()
                 .border_color(if tab_focused {
                     theme.focus_ring
@@ -8611,7 +8648,7 @@ impl ShellView {
                 .bg(if tab_focused {
                     theme.selection_bg
                 } else if is_active {
-                    theme.tab_active_bg
+                    theme.surface_bg
                 } else {
                     rgba(0x00000000)
                 })
@@ -8621,6 +8658,7 @@ impl ShellView {
                     theme.text_secondary
                 })
                 .cursor_pointer()
+                .when(is_active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                 .when(!is_active, |el| {
                     el.hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                 })
@@ -8804,8 +8842,8 @@ impl ShellView {
             .h(px(metrics::TABBAR_H))
             .flex_none()
             .w_full()
-            .px_2()
-            .bg(theme.surface_bg)
+            .px(px(10.0))
+            .bg(theme.window_bg)
             .border_b_1()
             .border_color(theme.border)
             .child(tabs)
@@ -8857,12 +8895,12 @@ impl ShellView {
             } else {
                 Toggled::False
             })
-            .size(px(28.0))
+            .size(px(30.0))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
+            .rounded(px(8.0))
             // S4: roving chrome focus — same 1px focus ring as tabs/titles.
             .border_1()
             .border_color(if focused {
@@ -8871,9 +8909,18 @@ impl ShellView {
                 rgba(0x00000000)
             })
             .cursor_pointer()
-            .when(active && !focused, |el| el.bg(theme.accent_soft))
+            .when(active && !focused, |el| {
+                el.bg(theme.accent_soft)
+                    .border_color(theme.accent.opacity(0.28))
+            })
             .when(focused, |el| el.bg(theme.selection_bg))
-            .hover(|style| style.bg(theme.hover_bg))
+            .hover(move |style| {
+                style.bg(if active {
+                    theme.accent_soft
+                } else {
+                    theme.hover_bg
+                })
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
@@ -8980,9 +9027,9 @@ impl ShellView {
             // the corner group sits flush at the bottom.
             .gap_0()
             .flex_none()
-            .w(px(36.0))
+            .w(px(40.0))
             .h_full()
-            .py_2()
+            .py(px(8.0))
             .bg(theme.window_bg)
             .when(right, |el| el.border_l_1())
             .when(!right, |el| el.border_r_1())
@@ -9043,13 +9090,13 @@ impl ShellView {
             .items_center()
             .justify_between()
             .gap_2()
-            .h(px(30.0))
+            .h(px(34.0))
             .flex_none()
-            .pl_3()
-            .pr_1()
+            .px(px(12.0))
+            .pr(px(4.0))
             .border_b_1()
             .border_color(theme.border)
-            .text_xs()
+            .text_size(px(12.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(theme.text_secondary)
             .on_mouse_down(
@@ -9069,7 +9116,21 @@ impl ShellView {
                     cx.notify();
                 }),
             )
-            .child(i18n::t(title))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(icons::icon(
+                        Self::stripe_icon(panel),
+                        icons::ICON_SM,
+                        theme.text_muted,
+                    ))
+                    .child(div().min_w_0().truncate().child(i18n::t(title))),
+            )
             // Pane close ×: press only arms it; the Host hide intent is sent on
             // a release still inside the button. No focus-ring wrapper (the
             // old conditional blue border); hover/pressed background only.
@@ -9946,14 +10007,28 @@ impl ShellView {
             .min_h_0()
             .items_center()
             .justify_center()
-            .gap_1()
+            .gap(px(8.0))
             .p_4()
             .text_center()
-            .child(div().text_color(theme.text_secondary).child(i18n::t(title)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon("folder", 18.0, theme.text_muted)),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(i18n::t(title)),
+            )
             .when(!detail.is_empty(), |el| {
                 el.child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(theme.text_muted)
                         .child(i18n::t(detail)),
                 )
@@ -11892,12 +11967,25 @@ impl ShellView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap(px(10.0))
             .p_4()
             .text_center()
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .flex_none()
+                    .size(px(38.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgba(0xffffff24))
+                    .bg(rgba(0xffffff0d))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon("terminal", 18.0, theme.terminal_fg)),
+            )
+            .child(
+                div()
+                    .text_size(px(15.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.terminal_fg)
                     .child(shell_tr(title)),
@@ -11946,35 +12034,53 @@ impl ShellView {
             .aria_label(i18n::t("Quick Connect"))
             .flex()
             .flex_col()
-            .gap_3()
-            .w(px(620.0))
+            .gap(px(16.0))
+            .w(px(600.0))
             .max_w_full()
             .max_h_full()
             .overflow_y_scroll()
-            .p_4()
-            .rounded_lg()
+            .p(px(dialog_style::DIALOG_PAD))
+            .rounded(px(14.0))
             .bg(theme.overlay_bg)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.menu_border)
             .shadow_lg();
 
         card = card.child(
             div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .justify_between()
-                .gap_2()
+                .gap_3()
+                .w_full()
                 .child(
                     div()
-                        .text_size(px(15.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(i18n::t("Quick Connect")),
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .flex_1()
+                        .min_w_0()
+                        .child(dialog_style::header_badge(
+                            "link",
+                            dialog_style::DialogBadgeTone::Accent,
+                            theme,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .pt(px(2.0))
+                                .text_size(px(22.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(i18n::t("Quick Connect")),
+                        ),
                 )
-                .child(Self::ghost_icon_button(
+                .child(Self::icon_action_button(
                     SharedString::from("quick-connect-close"),
-                    "×",
+                    "close",
                     SharedString::from(shell_tr("Close Quick Connect")),
                     theme,
                     cx,
@@ -11992,7 +12098,12 @@ impl ShellView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap(px(2.0))
+                .p(px(3.0))
+                .rounded(px(9.0))
+                .bg(theme.window_bg)
+                .border_1()
+                .border_color(theme.border)
                 .w_full();
             for id in ["ssh", "telnet", "serial"] {
                 let selected = protocol == id;
@@ -12005,14 +12116,15 @@ impl ShellView {
                     .role(Role::Tab)
                     .aria_label(SharedString::from(label.clone()))
                     .aria_selected(selected)
-                    .flex_none()
-                    .h(px(28.0))
-                    .px_2()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.0))
+                    .px(px(8.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .rounded_md()
+                    .rounded(px(6.0))
                     .border_1()
                     .border_color(if focused {
                         theme.focus_ring
@@ -12022,11 +12134,15 @@ impl ShellView {
                         rgba(0x00000000)
                     })
                     .when(selected, |el| {
-                        el.bg(theme.tab_active_bg).text_color(theme.text_primary)
+                        el.bg(theme.surface_bg)
+                            .text_color(theme.text_primary)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
                     .when(!selected, |el| el.text_color(theme.text_secondary))
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme.hover_bg))
+                    .when(!selected, |el| {
+                        el.hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener({
@@ -12064,13 +12180,13 @@ impl ShellView {
                     .role(Role::Button)
                     .aria_label(SharedString::from(shell_tr("Refresh Ports")))
                     .flex_none()
-                    .h(px(28.0))
-                    .px_2()
+                    .h(px(32.0))
+                    .px(px(10.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .rounded_md()
+                    .rounded(px(6.0))
                     .border_1()
                     .border_color(if focused {
                         theme.focus_ring
@@ -12078,7 +12194,7 @@ impl ShellView {
                         rgba(0x00000000)
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme.hover_bg))
+                    .hover(|style| style.bg(theme.surface_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
@@ -12135,8 +12251,8 @@ impl ShellView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(92.0))
-                            .text_size(px(12.0))
+                            .w(px(96.0))
+                            .text_size(px(13.0))
                             .text_color(theme.text_secondary)
                             .child(SharedString::from(field_label.clone())),
                     );
@@ -12162,8 +12278,8 @@ impl ShellView {
                         .gap_1()
                         .min_w_0()
                         .h(px(32.0))
-                        .px_2()
-                        .rounded_md()
+                        .px(px(10.0))
+                        .rounded(px(6.0))
                         .bg(theme.input_bg)
                         .border_1()
                         .border_color(if field_focused {
@@ -12252,7 +12368,7 @@ impl ShellView {
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.0))
                             .w_full();
                         let mut suggestion_count = 0usize;
                         for option in &field.options {
@@ -12368,14 +12484,14 @@ impl ShellView {
                             .flex_1()
                             .min_w_0()
                             .flex_wrap()
-                            .p_0p5()
-                            .rounded_md()
-                            .bg(theme.input_bg)
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(theme.window_bg)
                             .border_1()
                             .border_color(if field_focused {
                                 theme.focus_ring
                             } else {
-                                theme.input_border
+                                theme.border
                             });
                         for option in &field.options {
                             let selected = option.id == field.value;
@@ -12388,26 +12504,34 @@ impl ShellView {
                             let aria = format!("{}: {}", field_label, option_label);
                             let option_id = option.id.clone();
                             let field_id_for_click = field_id.clone();
-                            let mut chip = div()
+                            let chip = div()
                                 .id(chip_id)
                                 .role(Role::RadioButton)
                                 .aria_label(SharedString::from(aria))
                                 .aria_selected(selected)
                                 .flex_none()
-                                .h(px(26.0))
-                                .px_2()
+                                .h(px(28.0))
+                                .px(px(10.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(4.0))
-                                .text_size(px(12.0))
+                                .rounded(px(6.0))
+                                .text_size(px(13.0))
+                                .border_1()
+                                .border_color(if field_focused && selected {
+                                    theme.focus_ring
+                                } else if selected {
+                                    theme.border
+                                } else {
+                                    rgba(0x00000000)
+                                })
                                 .text_color(if selected {
                                     theme.text_primary
                                 } else {
                                     theme.text_secondary
                                 })
                                 .when(selected, |el| {
-                                    el.bg(theme.accent_soft)
+                                    el.bg(theme.surface_bg)
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                 })
                                 .cursor_pointer()
@@ -12438,9 +12562,6 @@ impl ShellView {
                                     }),
                                 )
                                 .child(SharedString::from(option_label));
-                            if field_focused && selected {
-                                chip = chip.border_1().border_color(theme.focus_ring);
-                            }
                             track = track.child(chip);
                         }
                         row = row.child(track);
@@ -12460,8 +12581,8 @@ impl ShellView {
                             .flex_1()
                             .min_w_0()
                             .h(px(32.0))
-                            .px_2()
-                            .rounded_md()
+                            .px(px(10.0))
+                            .rounded(px(6.0))
                             .bg(theme.input_bg)
                             .border_1()
                             .border_color(if field_focused {
@@ -12470,7 +12591,7 @@ impl ShellView {
                                 theme.input_border
                             })
                             .cursor_pointer()
-                            .hover(|style| style.bg(theme.hover_bg))
+                            .hover(|style| style.border_color(theme.focus_ring))
                             .child(
                                 div()
                                     .flex_1()
@@ -12535,10 +12656,10 @@ impl ShellView {
                 .items_center()
                 .gap_1()
                 .w_full()
-                .min_h(px(36.0))
-                .px_3()
+                .min_h(px(34.0))
+                .px(px(12.0))
                 .py_1()
-                .rounded_md()
+                .rounded(px(6.0))
                 .bg(theme.input_bg)
                 .border_1()
                 .border_color(theme.accent);
@@ -12585,9 +12706,20 @@ impl ShellView {
         {
             card = card.child(
                 div()
-                    .text_xs()
-                    .text_color(theme.critical)
-                    .child(SharedString::from(quick_connect_error_display(error))),
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_1p5()
+                    .w_full()
+                    .child(icons::icon("warning", icons::ICON_SM, theme.critical))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(theme.critical)
+                            .child(SharedString::from(quick_connect_error_display(error))),
+                    ),
             );
         }
 
@@ -12645,7 +12777,7 @@ impl ShellView {
         card = card.child(actions);
         card = card.child(
             div()
-                .text_xs()
+                .text_size(px(11.5))
                 .text_color(theme.text_muted)
                 .child(shell_tr("Tab to move · Enter to connect · Esc to close")),
         );
@@ -12862,57 +12994,60 @@ impl ShellView {
         let message = close_tabs_confirm_message(confirm);
         let dont_ask = confirm.dont_ask_again;
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
+        let header = if embedded {
+            div().flex().flex_col().gap_1().w_full().child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(22.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.text_primary)
                     .child(title),
             )
-            .child(Self::ghost_icon_button(
-                SharedString::from("close-tabs-confirm-close"),
-                "×",
-                SharedString::from(shell_tr("Cancel")),
-                theme,
-                cx,
-                ShellAction::CancelCloseTabs,
-                24.0,
-            ));
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .child(dialog_style::dialog_header(
+                    "warning",
+                    dialog_style::DialogBadgeTone::Critical,
+                    title,
+                    "",
+                    theme,
+                ))
+                .child(Self::icon_action_button(
+                    SharedString::from("close-tabs-confirm-close"),
+                    "close",
+                    SharedString::from(shell_tr("Cancel")),
+                    theme,
+                    cx,
+                    ShellAction::CancelCloseTabs,
+                    24.0,
+                ))
+        };
 
-        let mut card = div()
+        let mut card = dialog_style::modal_card(theme)
             .id("close-tabs-confirm")
             .role(Role::Dialog)
             .aria_label(title)
-            .flex()
-            .flex_col()
-            .gap_3()
+            .gap(px(16.0))
             .max_w_full()
-            .p_4()
             // Native close-tabs window (task-86): full-bleed content only.
             .when(embedded, |el| {
                 el.w_full()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .p_6()
+                    .p(px(28.0))
                     .bg(theme.window_bg)
                     .rounded(px(0.0))
                     .border_0()
                     .shadow_none()
             })
             .when(!embedded, |el| {
-                el.w(px(460.0))
-                    .rounded_lg()
-                    .bg(theme.overlay_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_lg()
+                el.w(px(480.0)).p(px(dialog_style::DIALOG_PAD))
             })
             // Clicks inside the card must not count as a scrim click (which
             // cancels). Button listeners run first in the bubble phase; this
@@ -12929,17 +13064,26 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(!embedded, |el| el.child(header))
+            .child(header)
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(px(13.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.critical)
                     .child(SharedString::from(message)),
             );
 
         if !confirm.details.is_empty() {
-            let mut list = div().flex().flex_col().gap_1();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.control_bg);
             for line in &confirm.details {
                 list = list.child(
                     div()
@@ -12952,6 +13096,7 @@ impl ShellView {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .text_size(px(13.0))
                                 .text_color(theme.text_primary)
                                 .child(SharedString::from(
                                     super::window_manager::consequence_bullet_display(line),
@@ -12962,11 +13107,14 @@ impl ShellView {
             card = card.child(list);
         }
         if !confirm.note_text.is_empty() {
-            card = card.child(div().text_xs().text_color(theme.text_muted).child(
-                SharedString::from(super::window_manager::consequence_note_display(
-                    &confirm.note_text,
-                )),
-            ));
+            card = card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(
+                        super::window_manager::consequence_note_display(&confirm.note_text),
+                    )),
+            );
         }
 
         let checkbox = div()
@@ -12997,13 +13145,13 @@ impl ShellView {
             .child(
                 div()
                     .flex_none()
-                    .size(px(14.0))
-                    .rounded_sm()
+                    .size(px(16.0))
+                    .rounded(px(4.0))
                     .border_1()
                     .border_color(if dont_ask {
                         theme.accent
                     } else {
-                        theme.text_muted
+                        theme.input_border
                     })
                     .bg(if dont_ask {
                         theme.accent
@@ -13013,13 +13161,14 @@ impl ShellView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.0))
                     .text_color(theme.accent_text)
-                    .child(if dont_ask { "✓" } else { "" }),
+                    .when(dont_ask, |el| {
+                        el.child(icons::icon("check", 12.0, theme.accent_text))
+                    }),
             )
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(13.0))
                     .text_color(theme.text_secondary)
                     .child(shell_tr("Don't ask again")),
             );
@@ -13054,6 +13203,9 @@ impl ShellView {
                 focus == DestructiveConfirmFocus::Confirm,
                 theme,
             ));
+        if embedded {
+            card = card.child(div().flex_1());
+        }
         card = card.child(footer);
 
         let root = div()
@@ -13159,10 +13311,10 @@ impl ShellView {
                 .aria_keyshortcuts(access_key)
                 .aria_expanded(is_open)
                 .h(px(MENU_BAR_H - 6.0))
-                .px_2()
+                .px(px(10.0))
                 .flex()
                 .items_center()
-                .rounded_md()
+                .rounded(px(6.0))
                 .border_1()
                 .border_color(if focused_stop {
                     theme.focus_ring
@@ -13170,14 +13322,15 @@ impl ShellView {
                     rgba(0x00000000)
                 })
                 .cursor_pointer()
-                .text_xs()
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if is_open || armed_selected || focused_stop {
                     theme.text_primary
                 } else {
                     theme.text_secondary
                 })
                 .when(is_open || armed_selected || focused_stop, |el| {
-                    el.bg(theme.selection_bg)
+                    el.bg(theme.accent_soft)
                 })
                 .hover(|style| style.bg(theme.menu_hover_bg).text_color(theme.text_primary))
                 // Hover-switch: with a Top menu open, moving onto another
@@ -13273,7 +13426,7 @@ impl ShellView {
             .h(px(MENU_BAR_H))
             .flex_none()
             .w_full()
-            .px_2()
+            .px(px(10.0))
             .bg(theme.window_bg)
             .border_b_1()
             .border_color(theme.border)
@@ -13312,7 +13465,8 @@ impl ShellView {
                     .min_w_0()
                     .flex()
                     .justify_end()
-                    .text_xs()
+                    .text_size(px(11.0))
+                    .font_family("Consolas")
                     .text_color(theme.text_muted)
                     .child(SharedString::from(format!("gTerm {version}"))),
             );
@@ -13683,7 +13837,7 @@ impl ShellView {
             .flex()
             .flex_col()
             .p_1()
-            .rounded_md()
+            .rounded(px(8.0))
             .border_1()
             .border_color(theme.menu_border)
             .bg(theme.menu_bg)
@@ -14500,10 +14654,10 @@ impl ShellView {
             .flex()
             .flex_row()
             .items_center()
-            .h(px(32.0))
+            .h(px(34.0))
             .w_full()
-            .px_2()
-            .rounded_md()
+            .px(px(12.0))
+            .rounded(px(7.0))
             .bg(theme.input_bg)
             .border_1()
             .border_color(if focus == TextPromptFocus::Field {
@@ -14511,7 +14665,7 @@ impl ShellView {
             } else {
                 theme.input_border
             })
-            .text_sm()
+            .text_size(px(13.0))
             .text_color(if name.is_empty() {
                 theme.text_muted
             } else {
@@ -14527,14 +14681,22 @@ impl ShellView {
             .id("text-prompt-submit")
             .role(Role::Button)
             .aria_label(submit_label)
-            .h(px(28.0))
+            .h(px(30.0))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .px_3()
-            .rounded_md()
-            .text_xs()
+            .px(px(14.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if focus == TextPromptFocus::Submit {
+                theme.focus_ring
+            } else if can_submit {
+                theme.accent
+            } else {
+                theme.border
+            })
+            .text_size(px(13.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(if can_submit {
                 theme.accent_text
@@ -14547,9 +14709,6 @@ impl ShellView {
                 theme.control_bg
             })
             .child(submit_label);
-        if focus == TextPromptFocus::Submit {
-            submit = submit.border_1().border_color(theme.focus_ring);
-        }
         if can_submit {
             submit = submit
                 .cursor_pointer()
@@ -14563,29 +14722,64 @@ impl ShellView {
                 );
         }
 
-        let card = div()
+        let native = self.tool_kind.is_some();
+        let title = shell_tr(prompt.title());
+        let subtitle = prompt.subtitle();
+        let header = if native {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_secondary)
+                        .child(subtitle),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .child(dialog_style::header_text(title, subtitle, theme))
+                .child(Self::icon_action_button(
+                    SharedString::from("text-prompt-close-x"),
+                    "close",
+                    SharedString::from(shell_tr("Cancel prompt")),
+                    theme,
+                    cx,
+                    ShellAction::CancelPrompt,
+                    24.0,
+                ))
+        };
+        let card = dialog_style::modal_card(theme)
             .id("text-prompt-card")
             .occlude()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            // Native prompt window (task-86): full-bleed content only.
-            .when(self.tool_kind.is_some(), |el| {
+            .gap(px(16.0))
+            .when(native, |el| {
                 el.w_full()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .p_6()
+                    .p(px(28.0))
                     .bg(theme.window_bg)
+                    .rounded(px(0.0))
+                    .border_0()
+                    .shadow_none()
             })
-            .when(self.tool_kind.is_none(), |el| {
-                el.w(px(380.0))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.menu_border)
-                    .bg(theme.menu_bg)
-                    .shadow_lg()
+            .when(!native, |el| {
+                el.w(px(420.0)).p(px(dialog_style::DIALOG_PAD))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -14595,45 +14789,10 @@ impl ShellView {
                 MouseButton::Right,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(shell_tr(prompt.title())),
-                        )
-                        .child(Self::ghost_icon_button(
-                            SharedString::from("text-prompt-close-x"),
-                            "×",
-                            SharedString::from(shell_tr("Cancel prompt")),
-                            theme,
-                            cx,
-                            ShellAction::CancelPrompt,
-                            22.0,
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_secondary)
-                    .child(prompt.subtitle()),
-            )
+            .child(header)
             .child(input)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
+                dialog_style::modal_actions()
                     .child(Self::focus_ring_wrap(
                         Self::secondary_button(
                             "text-prompt-cancel",
@@ -14684,29 +14843,58 @@ impl ShellView {
         }
         let prompt = self.confirm_prompt.clone()?;
         let focus = self.confirm_prompt_focus;
-        let card = div()
+        let native = self.tool_kind.is_some();
+        let title = shell_tr(prompt.title);
+        let header = if native {
+            div().flex().flex_col().gap_1().w_full().child(
+                div()
+                    .text_size(px(22.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(title),
+            )
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .child(dialog_style::dialog_header(
+                    "warning",
+                    dialog_style::DialogBadgeTone::Critical,
+                    title,
+                    "",
+                    theme,
+                ))
+                .child(Self::icon_action_button(
+                    SharedString::from("confirm-prompt-close-x"),
+                    "close",
+                    SharedString::from(shell_tr("Cancel")),
+                    theme,
+                    cx,
+                    ShellAction::CancelPrompt,
+                    24.0,
+                ))
+        };
+        let card = dialog_style::modal_card(theme)
             .id("confirm-prompt-card")
             .occlude()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            // Native confirm window (task-86): full-bleed content only.
-            .when(self.tool_kind.is_some(), |el| {
+            .gap(px(16.0))
+            .when(native, |el| {
                 el.w_full()
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .p_6()
+                    .p(px(28.0))
                     .bg(theme.window_bg)
+                    .rounded(px(0.0))
+                    .border_0()
+                    .shadow_none()
             })
-            .when(self.tool_kind.is_none(), |el| {
-                el.w(px(440.0))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.menu_border)
-                    .bg(theme.menu_bg)
-                    .shadow_lg()
+            .when(!native, |el| {
+                el.w(px(440.0)).p(px(dialog_style::DIALOG_PAD))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -14716,44 +14904,15 @@ impl ShellView {
                 MouseButton::Right,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(self.tool_kind.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(shell_tr(prompt.title)),
-                        )
-                        .child(Self::ghost_icon_button(
-                            SharedString::from("confirm-prompt-close-x"),
-                            "×",
-                            SharedString::from(shell_tr("Cancel")),
-                            theme,
-                            cx,
-                            ShellAction::CancelPrompt,
-                            22.0,
-                        )),
-                )
-            })
+            .child(header)
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_secondary)
                     .child(prompt.message.clone()),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
+                dialog_style::modal_actions()
                     .child(Self::focus_ring_wrap(
                         Self::secondary_button(
                             "confirm-prompt-cancel",
@@ -14818,13 +14977,50 @@ impl ShellView {
         } else {
             shell_fmt("Version {0}", &[version])
         };
-        let card = div()
+        let title = i18n::t("About gTerm");
+        let subtitle = shell_tr("Native terminal and SFTP client.");
+        let header = if embedded {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_secondary)
+                        .child(subtitle),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .child(dialog_style::header_text(title, subtitle, theme))
+                .child(Self::icon_action_button(
+                    SharedString::from("about-close-x"),
+                    "close",
+                    SharedString::from(shell_tr("Close About dialog")),
+                    theme,
+                    cx,
+                    ShellAction::CloseAbout,
+                    24.0,
+                ))
+        };
+        let card = dialog_style::modal_card(theme)
             .id("about-card")
             .occlude()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
+            .gap(px(18.0))
             // Native About window (task-86): full-bleed content, normal
             // padding, no card border/shadow/scrim and no duplicate inner
             // title/× (the OS titlebar carries both).
@@ -14833,16 +15029,14 @@ impl ShellView {
                     .h_full()
                     .min_w_0()
                     .min_h_0()
-                    .p_6()
+                    .p(px(28.0))
                     .bg(theme.window_bg)
+                    .rounded(px(0.0))
+                    .border_0()
+                    .shadow_none()
             })
             .when(!embedded, |el| {
-                el.w(px(380.0))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.overlay_bg)
-                    .shadow_lg()
+                el.w(px(420.0)).p(px(dialog_style::DIALOG_PAD))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -14852,56 +15046,25 @@ impl ShellView {
                 MouseButton::Right,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(!embedded, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(i18n::t("About gTerm")),
-                        )
-                        .child(Self::ghost_icon_button(
-                            SharedString::from("about-close-x"),
-                            "×",
-                            SharedString::from(shell_tr("Close About dialog")),
-                            theme,
-                            cx,
-                            ShellAction::CloseAbout,
-                            22.0,
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_secondary)
-                    .child(shell_tr("Native terminal and SFTP client.")),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(version_text)),
-            )
+            .child(header)
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .justify_end()
-                    .child(Self::primary_button(
-                        "about-close",
-                        "Close",
-                        theme,
-                        cx,
-                        ShellAction::CloseAbout,
-                    )),
-            );
+                    .items_center()
+                    .w_full()
+                    .pt(px(2.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(version_text)),
+            )
+            .child(dialog_style::modal_actions().child(Self::primary_button(
+                "about-close",
+                "Close",
+                theme,
+                cx,
+                ShellAction::CloseAbout,
+            )));
 
         let root = div().id("about-scrim").occlude().flex().flex_col();
         if embedded {
@@ -14959,6 +15122,16 @@ impl ShellView {
             SharedString::from(raw_connection.to_owned())
         };
 
+        let state_readout = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .h(px(22.0))
+            .text_color(theme.text_primary)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .child(div().flex_none().size(px(6.0)).rounded_full().bg(tone))
+            .child(div().flex_none().child(connection_label));
         let mut left = div()
             .flex()
             .flex_row()
@@ -14966,8 +15139,7 @@ impl ShellView {
             .gap_2()
             .flex_1()
             .min_w_0()
-            .child(div().flex_none().size(px(6.0)).rounded_full().bg(tone))
-            .child(div().flex_none().child(connection_label));
+            .child(state_readout);
         if !status.connection_target.is_empty() {
             left = left.child(
                 div()
@@ -14992,7 +15164,8 @@ impl ShellView {
             .items_center()
             .gap_3()
             .min_w_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            .text_color(theme.text_muted);
         // Live selection readout on the right, independent of the transient
         // Host status sentence so dragging never overwrites or flickers it.
         if let Some(selection_summary) = status.selection_summary_text() {
@@ -15046,10 +15219,20 @@ impl ShellView {
         // state, no timer, no extra chrome focus stop.
         right = right.child(dataflow::status_bar_indicator(theme, status));
         if status.cols > 0 && status.rows > 0 {
-            right = right.child(format!("{}×{}", status.cols, status.rows));
+            right = right.child(
+                div()
+                    .flex_none()
+                    .font_family("Consolas")
+                    .child(format!("{}×{}", status.cols, status.rows)),
+            );
         }
         if !status.encoding.is_empty() {
-            right = right.child(SharedString::from(status.encoding.clone()));
+            right = right.child(
+                div()
+                    .flex_none()
+                    .font_family("Consolas")
+                    .child(SharedString::from(status.encoding.clone())),
+            );
         }
         if !status.backend.is_empty() {
             right = right.child(SharedString::from(status.backend.clone()));
@@ -15065,12 +15248,12 @@ impl ShellView {
             .h(px(metrics::STATUS_H))
             .flex_none()
             .w_full()
-            .px_3()
+            .px(px(12.0))
             .bg(theme.surface_bg)
             .border_t_1()
             .border_color(theme.border)
-            .text_xs()
-            .text_color(theme.text_secondary)
+            .text_size(px(11.5))
+            .text_color(theme.text_muted)
             // E4: expose the status bar as a named region so UIA/NVDA lands on
             // the connection state, sync chip and dimensions; static readouts
             // stay plain text children.
@@ -15138,14 +15321,16 @@ impl ShellView {
             .flex()
             .items_center()
             .justify_center()
-            .px_3()
-            .rounded_md()
+            .px(px(14.0))
+            .rounded(px(6.0))
             .cursor_pointer()
-            .bg(theme.critical)
-            .text_xs()
+            .bg(theme.critical.opacity(0.12))
+            .border_1()
+            .border_color(theme.critical.opacity(0.45))
+            .text_size(px(13.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme.accent_text)
-            .hover(|style| style.opacity(0.9))
+            .text_color(theme.critical)
+            .hover(|style| style.bg(theme.critical.opacity(0.20)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, window, cx| {
@@ -15170,16 +15355,18 @@ impl ShellView {
             .id(id)
             .role(Role::Button)
             .aria_label(shell_tr(label))
-            .h(px(28.0))
+            .h(px(30.0))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .px_3()
-            .rounded_md()
+            .px(px(14.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(theme.border)
             .cursor_pointer()
             .bg(theme.control_bg)
-            .text_xs()
+            .text_size(px(13.0))
             .text_color(theme.text_secondary)
             .hover(|style| {
                 style
@@ -17021,24 +17208,22 @@ mod tests {
         // keeps labels even with both side docks open; 400 px switches to
         // compact icon-only controls but still has all five actions.
         let (available, compact) = connection_toolbar_layout(1280.0);
-        assert_eq!(available, 1264.0);
+        assert_eq!(available, 1260.0);
         assert!(!compact);
         let (available, compact) = connection_toolbar_layout(400.0);
-        assert_eq!(available, 384.0);
+        assert_eq!(available, 380.0);
         assert!(compact);
         let (available, compact) = connection_toolbar_layout(556.0);
-        assert_eq!(available, 540.0);
+        assert_eq!(available, 536.0);
         assert!(!compact);
         let (available, compact) = connection_toolbar_layout(555.0);
-        assert_eq!(available, 539.0);
+        assert_eq!(available, 535.0);
         assert!(compact);
-        // The body below menu + toolbar has the same remaining height as the
-        // old center column: menu 30 + toolbar 36 + status 24, so the terminal
-        // viewport/pointer probe geometry is unchanged for the center column.
+        // Menu 34 + toolbar 42 + status 28 leave 696 px for the body at 800 px.
         let viewport_h = 800.0;
         let body_h = viewport_h - MENU_BAR_H - CONNECTION_TOOLBAR_H - metrics::STATUS_H;
-        assert_eq!(body_h, 800.0 - 30.0 - 36.0 - 24.0);
-        assert_eq!(body_h, 710.0);
+        assert_eq!(body_h, 800.0 - 34.0 - 42.0 - 28.0);
+        assert_eq!(body_h, 696.0);
     }
 
     #[test]

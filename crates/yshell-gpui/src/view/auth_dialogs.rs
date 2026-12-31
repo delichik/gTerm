@@ -18,9 +18,15 @@
 //!
 //! ## Interaction contract
 //!
-//! * All three prompts render a full-window scrim + centered card (v2 Theme
-//!   tokens, same shape as the close-tabs confirmation / About overlays) and
-//!   are painted last by `ShellView::render`.
+//! * Every prompt is painted last by `ShellView::render` in one of two Ink &
+//!   Paper presentations (see §23 / §24 of the design language): the
+//!   independent native Auth window is a full-bleed page (20 px title +
+//!   optional 12.5 px description, card-grouped fields, 56 px footer with
+//!   30 px buttons; the OS titlebar is the only titlebar), while the in-shell
+//!   fallback is a floating modal card (`dialog_style::modal_card`: 12 px
+//!   radius / 24 px padding, 34 px badge + 18 px title + description, 24 px
+//!   ghost close and a right-aligned `modal_actions` row) above a full-window
+//!   scrim.
 //! * While any prompt is projected visible the modal owns the keyboard: every
 //!   keydown returns `true` so the root handler stops propagation and nothing
 //!   reaches the terminal, Quick Connect, a popup or a menu. Mouse clicks stop
@@ -198,14 +204,16 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, KeyDownEvent, MouseButton, Rgba, Role,
-    SharedString, Stateful, Toggled, Window,
+    div, prelude::*, px, rgba, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
+    Role, SharedString, Stateful, Toggled, Window,
 };
 use yshell_gpui_wire::{AuthKeyOption, AuthPromptQuestion, ShellProjection};
 
 use super::accessibility;
+use super::dialog_style::{self, DialogBadgeTone};
 use super::i18n;
 use super::icons;
+use super::settings_style::{self, FormButtonTone};
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -264,8 +272,8 @@ fn auth_tr(en: &'static str) -> &'static str {
         }
         "At least 8 characters." => "至少需要 8 个字符。",
         "If you forget the master password it cannot be recovered." => "忘记主密码后将无法恢复。",
-        "Removing the master password keeps saved sessions and keys, but they will no longer be protected by your master password; they are re-encrypted with a locally generated fallback key instead. This cannot be undone." => {
-            "移除主密码后，已保存的会话和密钥仍会保留，但不再受你的主密码保护，而是改由本机自动生成的备用密钥加密。此操作无法撤销。"
+        "Saved sessions and keys stay, re-encrypted with a locally generated fallback key instead of your master password. Cannot be undone." => {
+            "已保存的会话和密钥仍会保留，但不再受你的主密码保护，改由本机生成的备用密钥加密。此操作无法撤销。"
         }
         "Setting did not complete. Try again." => "设置未完成，请重试。",
         "Changing did not complete. Try again." => "更改未完成，请重试。",
@@ -339,8 +347,9 @@ const MASTER_RESET_WARNING: &str = "Resetting clears all stored secrets (such as
 
 /// Critical warning on the `remove` dialog. Removal keeps the saved data but
 /// re-encrypts it under a locally generated fallback key, so the master
-/// password no longer protects it.
-const MASTER_REMOVE_WARNING: &str = "Removing the master password keeps saved sessions and keys, but they will no longer be protected by your master password; they are re-encrypted with a locally generated fallback key instead. This cannot be undone.";
+/// password no longer protects it. Kept to two short sentences so the 260 px
+/// full-bleed Auth window shows the whole consequence without scrolling.
+const MASTER_REMOVE_WARNING: &str = "Saved sessions and keys stay, re-encrypted with a locally generated fallback key instead of your master password. Cannot be undone.";
 
 /// Inline failures shown when a `set` / `change` / `remove` submit does not
 /// resolve within [`RESET_SUBMIT_TIMEOUT`] (the timeout is shared by every
@@ -3090,9 +3099,20 @@ fn prompt_round_key(view: &AuthView) -> Option<PromptRoundKey> {
 }
 
 // ---------------------------------------------------------------------------
-// Visual helpers (v2 Theme; same idiom as close_tabs_confirm_overlay /
-// about_overlay in shell.rs — the helpers there are module-private, so the
-// same look is reproduced locally rather than changing shell.rs).
+// Visual helpers — Ink & Paper (§23 / §24).
+//
+// Two presentations share one vocabulary:
+//   * the independent native Auth window renders full-bleed (20 px title +
+//     12.5 px description, card-grouped fields, 56 px footer with 30 px
+//     buttons; the OS titlebar is the only titlebar), and
+//   * the in-shell fallback is a floating modal card (`dialog_style::modal_card`:
+//     12 px radius / 24 px padding, 34 px badge + 18 px title + description,
+//     right-aligned action row).
+// Buttons, inputs, switches and footer chrome come from
+// `settings_style::{form_button, form_control_surface, form_footer,
+// switch_control, group, divider}`; dialog surfaces from `dialog_style`.
+// Host actions, focus rings, Tab order, masked buffers and key routing stay in
+// the callers.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3102,11 +3122,9 @@ enum AuthButtonKind {
     Critical,
 }
 
-/// One dialog button in the shell's v2 button idiom: 28 px tall, 4 px radius,
-/// accent fill for the primary action, neutral `control_bg` for secondary,
-/// and `critical` fill for destructive actions. Disabled buttons have no
-/// hover, no click handler, no pointer cursor and a dimmed fill
-/// (`.opacity(0.5)`).
+/// Shared 30 px dialog button (accent primary, neutral secondary, tonal danger)
+/// with the delayed accessible tooltip. Disabled buttons keep the shared
+/// disabled chrome and take no click, hover or pointer cursor.
 fn auth_button(
     id: &'static str,
     label: &'static str,
@@ -3123,11 +3141,11 @@ fn auth_button(
     )
 }
 
-/// The same v2 button with an explicit (already localized) visible label and
+/// The same button with an explicit (already localized) visible label and
 /// accessibility label. Used where the destructive consequence should be
 /// spelled out to assistive technology even though the visible label is short
-/// (the red `重置` button), or where the visible action is a link-like entry to
-/// a destructive flow (`忘记密码？`).
+/// (the red reset button), or where the visible action is a link-like entry to
+/// a destructive flow (`Forgot password?`).
 #[allow(clippy::too_many_arguments)]
 fn auth_button_labeled(
     id: &'static str,
@@ -3140,45 +3158,55 @@ fn auth_button_labeled(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
+    let tone = match kind {
+        AuthButtonKind::Primary => FormButtonTone::Primary,
+        AuthButtonKind::Secondary => FormButtonTone::Secondary,
+        AuthButtonKind::Critical => FormButtonTone::Danger,
+    };
+    // Shared 30 px / 6 px radius / tonal primary-secondary-danger button.
+    // E4: the real AccessKit disabled state, focus ring and refusal to click
+    // while disabled all come from `form_button`.
+    let button = settings_style::form_button(
+        SharedString::from(id),
+        label,
+        aria_label,
+        tone,
+        focused,
+        enabled,
+        theme,
+        cx,
+        on_click,
+    );
+    // E4: delayed hover hint mirrors the localized visible label.
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
+}
+
+/// 24 px ghost close button in the floating modal header (shared `close` icon,
+/// never a text ×). While a master-dialog submit is pending it is dimmed and
+/// inert, but still swallows the click so it cannot reach the scrim.
+fn auth_close_button(
+    id: &'static str,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
     let mut button = div()
         .id(id)
         .role(Role::Button)
-        .aria_label(aria_label)
-        // E4: real AccessKit disabled state while the Host-reported gate
-        // (pending submit / missing required fields) disables this action.
+        .aria_label(auth_tr("Close dialog"))
         .aria_disabled(!enabled)
-        .h(px(28.0))
+        .size(px(24.0))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs();
-    if focused {
-        button = button.border_1().border_color(theme.focus_ring);
-    }
-    button = match kind {
-        AuthButtonKind::Primary => button
-            .bg(theme.accent)
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme.accent_text),
-        AuthButtonKind::Secondary => button.bg(theme.control_bg).text_color(theme.text_secondary),
-        AuthButtonKind::Critical => button
-            .bg(theme.critical)
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme.accent_text),
-    };
+        .rounded(px(6.0))
+        .child(icons::icon("close", 14.0, theme.text_muted));
     if enabled {
         button = button
             .cursor_pointer()
-            .hover(move |style| match kind {
-                AuthButtonKind::Primary => style.bg(theme.accent_hover),
-                AuthButtonKind::Secondary => style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary),
-                AuthButtonKind::Critical => style.opacity(0.9),
-            })
+            .hover(|style| style.bg(theme.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, window, cx| {
@@ -3187,65 +3215,117 @@ fn auth_button_labeled(
                 }),
             );
     } else {
-        button = button.opacity(0.5).cursor_not_allowed();
+        button = button.opacity(0.4).cursor_not_allowed().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+        );
     }
-    // E4: delayed hover hint mirrors the localized accessible label.
-    accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
+    accessibility::with_tooltip(button, SharedString::from(auth_tr("Close dialog")), theme)
 }
 
-/// Header for the master-password sub-dialog: title in `critical` for the
-/// destructive `remove` / `reset` kinds and `text_primary` for `set` /
-/// `change`, plus a `×` close button that takes the same guarded cancel path as
-/// Esc / backdrop only while no submit is in flight (dimmed + inert while
-/// pending, like the logging dialog header).
-fn master_dialog_header(
-    kind: MasterDialogKind,
-    title: &'static str,
-    pending: bool,
+/// Dialog header for both presentations.
+///
+/// * Native full-bleed Auth window: the shared 20 px page header with one
+///   optional 12.5 px description and the 28 px page inset. No inner close and
+///   no second titlebar — the OS titlebar owns both.
+/// * In-shell modal: `dialog_style::dialog_header` (34 px badge + 18 px
+///   semibold title + description) plus the 24 px ghost close button that
+///   takes the same cancel path as Esc and the scrim.
+#[allow(clippy::too_many_arguments)]
+fn auth_dialog_header(
+    icon_name: &'static str,
+    tone: DialogBadgeTone,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    close_id: &'static str,
+    modal: AuthModal,
+    close_enabled: bool,
     theme: &Theme,
     cx: &mut Context<ShellView>,
     embedded: bool,
 ) -> Div {
-    // Native Auth window: title + close live only in the OS titlebar.
+    let title: SharedString = title.into();
+    let description: SharedString = description.into();
     if embedded {
-        let _ = (kind, title, pending, theme, cx);
-        return div();
+        return settings_style::form_page_header(title, description, theme);
     }
-    let title_color = if kind.is_destructive() {
-        theme.critical
-    } else {
-        theme.text_primary
-    };
-    let mut close = div()
-        .id("auth-master-dialog-close")
-        .role(Role::Button)
-        .aria_label(auth_tr("Close dialog"))
-        .size(px(24.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .text_color(theme.text_muted)
-        .child("×");
-    if pending {
-        close = close.opacity(0.4).cursor_not_allowed().on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-        );
-    } else {
-        close = close
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.cancel_auth_modal(AuthModal::MasterDialog, window, cx);
-                }),
-            );
-    }
+    let close = auth_close_button(
+        close_id,
+        close_enabled,
+        theme,
+        cx,
+        move |this, window, cx| {
+            this.cancel_auth_modal(modal, window, cx);
+        },
+    );
     div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .child(div().flex_1().min_w_0().child(dialog_style::dialog_header(
+            icon_name,
+            tone,
+            title,
+            description,
+            theme,
+        )))
+        .child(close)
+}
+
+/// Scrollable dialog body between the header and the action row. Full-bleed
+/// pages inset it 28 px like the form pages; the modal card already owns its
+/// 24 px padding.
+fn auth_dialog_body(id: &'static str, embedded: bool) -> Stateful<Div> {
+    let body = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll();
+    if embedded {
+        body.px(px(settings_style::FORM_PAGE_PAD_X)).pb(px(8.0))
+    } else {
+        body
+    }
+}
+
+/// Action row: the shared 56 px form footer (28 px inset, hairline top border,
+/// right-aligned 30 px buttons) on the native page; a right-aligned
+/// `modal_actions` row in the floating card.
+fn auth_dialog_footer(embedded: bool, theme: &Theme) -> Div {
+    if embedded {
+        settings_style::form_footer(theme).justify_end().gap_2()
+    } else {
+        dialog_style::modal_actions()
+    }
+}
+
+/// 10 px rounded content card grouping a field block on the full-bleed page.
+/// Inside the floating modal the body already sits on the dialog surface, so
+/// the group is a plain column.
+fn auth_body_group(theme: &Theme, embedded: bool) -> Div {
+    if embedded {
+        settings_style::group(theme).p(px(12.0)).gap_2()
+    } else {
+        div().flex().flex_col().gap_2().w_full()
+    }
+}
+
+/// Field label row: 13 px medium label plus an optional single-line helper on
+/// the right (e.g. the 8-character rule next to the New field).
+fn auth_field_label(
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    theme: &Theme,
+) -> Div {
+    let hint: SharedString = hint.into();
+    let mut row = div()
         .flex()
         .flex_row()
         .items_center()
@@ -3254,30 +3334,37 @@ fn master_dialog_header(
         .w_full()
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(15.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(title_color)
-                .child(title),
-        )
-        .child(close)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(label.into()),
+        );
+    if !hint.is_empty() {
+        row = row.child(
+            div()
+                .flex_none()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child(hint),
+        );
+    }
+    row
 }
 
-/// Critical warning banner for the destructive `remove` / `reset`
-/// confirmations: critical wash + warning icon (same v2 idiom as the host-key
-/// MITM / auth-problem banners). The text spells out the irreversible
-/// consequence of the specific kind (`MASTER_REMOVE_WARNING` /
-/// `MASTER_RESET_WARNING`).
-fn master_dialog_warning_banner(text: &'static str, theme: &Theme) -> Div {
+/// Critical tonal warning / problem banner: critical wash, critical hairline,
+/// 16 px warning icon and 12.5 px critical text. Used for the host-key MITM
+/// warning, the master-password reset consequences and Host-projected auth
+/// problems / errors (the remove flow uses the quieter critical caution note so
+/// its 260 px page keeps the whole consequence on screen).
+fn auth_warning_banner(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_row()
         .items_start()
         .gap_2()
         .w_full()
-        .p_3()
-        .rounded_md()
+        .p(px(10.0))
+        .rounded(px(8.0))
         .bg(theme.critical.opacity(0.10))
         .border_1()
         .border_color(theme.critical.opacity(0.45))
@@ -3290,16 +3377,52 @@ fn master_dialog_warning_banner(text: &'static str, theme: &Theme) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(12.5))
                 .text_color(theme.critical)
-                .child(auth_tr(text)),
+                .child(text.into()),
         )
 }
 
-/// Floating card shared by the three prompts: centered `overlay_bg` surface,
-/// 1 px `menu_border`, `shadow_lg`, 8 px radius, 16 px padding. Clicks inside
-/// the card never count as a scrim click (the scrim click cancels).
+/// Critical warning banner for the destructive `reset` confirmation. The text
+/// spells out the irreversible consequence (`MASTER_RESET_WARNING`).
+fn master_dialog_warning_banner(text: &'static str, theme: &Theme) -> Div {
+    auth_warning_banner(auth_tr(text), theme)
+}
+
+/// Quiet inline caution (warning icon + critical text, no wash) for the
+/// master-password no-recovery note.
+fn auth_caution_note(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .child(
+            div()
+                .flex_none()
+                .child(icons::icon("warning", 14.0, theme.critical)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.0))
+                .text_color(theme.critical)
+                .child(text.into()),
+        )
+}
+
+/// Dialog surface shared by every auth prompt.
+///
+/// * Native Auth window (`embedded`): full-bleed `window_bg` page, no floating
+///   card, no scrim, no border/shadow — the OS titlebar is the only titlebar.
+/// * In-shell fallback: floating modal card via `dialog_style::modal_card`
+///   (`overlay_bg`, hairline `menu_border`, 12 px radius, `shadow_lg`, 24 px
+///   padding, 16 px gap between header / body / actions).
+///
+/// Clicks inside the card never count as a scrim click (the scrim click
+/// cancels).
 fn auth_card(
     id: &'static str,
     aria_label: &'static str,
@@ -3308,112 +3431,49 @@ fn auth_card(
     cx: &mut Context<ShellView>,
     embedded: bool,
 ) -> Stateful<Div> {
-    let card = div()
-        .id(id)
-        .role(Role::Dialog)
-        .aria_label(aria_label)
-        .occlude()
-        .flex()
-        .flex_col()
-        .gap_3()
-        // Button listeners run first in the bubble phase; this handler then
-        // stops the event before it reaches the scrim's cancel listener.
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-        )
-        .on_mouse_down(
-            MouseButton::Middle,
-            cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-        );
-    // Stage E / E6 (task-86): an independent native Auth window renders the
-    // prompt full-bleed: the OS titlebar is the only titlebar, so there is no
-    // floating card, no scrim, no border/shadow around the whole content, and
-    // the content fills the fixed-size client area with normal padding. Tall
-    // prompts scroll inside the window instead of clipping at high DPI. The
-    // in-window main-shell fallback keeps the historical centred card.
-    if embedded {
-        card.w_full()
+    let card = if embedded {
+        div()
+            .id(id)
+            .role(Role::Dialog)
+            .aria_label(aria_label)
+            .occlude()
+            .flex()
+            .flex_col()
+            .w_full()
             .h_full()
             .min_w_0()
             .min_h_0()
-            .p_6()
             .bg(theme.window_bg)
-            .overflow_y_scroll()
+            .overflow_hidden()
     } else {
-        card.gap_3()
+        dialog_style::modal_card(theme)
+            .id(id)
+            .role(Role::Dialog)
+            .aria_label(aria_label)
+            .occlude()
+            .flex()
+            .flex_col()
             .w(px(width))
             .max_w_full()
-            .p_4()
-            .rounded_lg()
-            .bg(theme.overlay_bg)
-            .border_1()
-            .border_color(theme.menu_border)
-            .shadow_lg()
-    }
-}
-
-/// Card header: 15 px semibold title + `×` close button that takes the same
-/// cancel path as Esc and the scrim.
-fn auth_header(
-    title: impl Into<SharedString>,
-    title_color: Rgba,
-    close_id: &'static str,
-    modal: AuthModal,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    embedded: bool,
-) -> Div {
-    // Native Auth window: the prompt title lives in the OS titlebar and the
-    // close affordance is the native OS X; never duplicate them in content.
-    if embedded {
-        let _ = (title, title_color, close_id, modal, theme, cx);
-        return div();
-    }
-    let title: SharedString = title.into();
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .w_full()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(15.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(title_color)
-                .child(title),
-        )
-        .child(
-            div()
-                .id(close_id)
-                .role(Role::Button)
-                .aria_label(auth_tr("Close dialog"))
-                .size(px(24.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_color(theme.text_muted)
-                .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, window, cx| {
-                        cx.stop_propagation();
-                        this.cancel_auth_modal(modal, window, cx);
-                    }),
-                )
-                .child("×"),
-        )
+            .max_h_full()
+            .p(px(dialog_style::DIALOG_PAD))
+            .gap_4()
+            .overflow_hidden()
+    };
+    // Button listeners run first in the bubble phase; this handler then stops
+    // the event before it reaches the scrim's cancel listener.
+    card.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+    )
+    .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+    )
+    .on_mouse_down(
+        MouseButton::Middle,
+        cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+    )
 }
 
 /// Full-window scrim: `theme.scrim`, centered card, `occlude()` so nothing
@@ -3468,24 +3528,10 @@ fn auth_scrim(
         .child(card)
 }
 
-/// Masked secret field. Keyboard input is routed here by the modal's key
-/// handler, so the field always shows the focused accent/focus-ring border.
-/// The accessibility value is the masked string only — never the plaintext.
-fn secret_field(
-    id: &'static str,
-    masked: &str,
-    caret: Caret,
-    placeholder: &'static str,
-    aria_label: &'static str,
-    theme: &Theme,
-) -> Stateful<Div> {
-    secret_field_with_focus(id, masked, caret, placeholder, aria_label, true, theme)
-}
-
-/// [`secret_field`] with explicit focus styling for cards that render more
-/// than one masked field. A focused field uses the accent focus-ring border
-/// and caret; an unfocused field keeps the neutral input border with no caret.
-/// The accessibility value is the masked string only — never the plaintext.
+/// Masked secret field on the shared 32 px / 6 px radius control surface. A
+/// focused field uses the accent focus-ring border and caret; an unfocused
+/// field keeps the neutral input border with no caret. The accessibility value
+/// is the masked string only — never the plaintext.
 fn secret_field_with_focus(
     id: &'static str,
     masked: &str,
@@ -3497,7 +3543,7 @@ fn secret_field_with_focus(
 ) -> Stateful<Div> {
     let placeholder = auth_tr(placeholder);
     let aria_label = auth_tr(aria_label);
-    let mut field = div()
+    let mut field = settings_style::form_control_surface(theme, focused)
         .id(id)
         .role(Role::PasswordInput)
         .aria_label(aria_label)
@@ -3505,23 +3551,6 @@ fn secret_field_with_focus(
     if !masked.is_empty() {
         field = field.aria_value(SharedString::from(masked.to_owned()));
     }
-    let mut field = field
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .w_full()
-        .min_h(px(32.0))
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(if focused {
-            theme.focus_ring
-        } else {
-            theme.input_border
-        });
     // Stage F / task-4: while an IME composition is being painted in this tool
     // window, the focused field keeps the caret row even when its buffer is
     // still empty, so the inline preedit is visible (the placeholder and its
@@ -3568,36 +3597,14 @@ fn secret_field_with_focus(
     field
 }
 
-/// MITM warning banner for the `changed` host-key mode (Slint `WinInfoBar`
-/// severity error, expressed with v2 tokens: critical wash + critical text).
+/// MITM warning banner for the `changed` host-key mode. The Host warning text
+/// is kept verbatim.
 fn host_key_warning_banner(theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .w_full()
-        .p_2()
-        .rounded_md()
-        .bg(theme.critical.opacity(0.10))
-        .border_1()
-        .border_color(theme.critical.opacity(0.45))
-        .child(
-            div()
-                .flex_none()
-                .child(icons::icon("warning", 14.0, theme.critical)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.critical)
-                .child(auth_tr(HOST_KEY_CHANGED_WARNING)),
-        )
+    auth_warning_banner(auth_tr(HOST_KEY_CHANGED_WARNING), theme)
 }
 
-/// Label/value row inside the host-key verification block.
+/// Label/value row inside the host-key verification card: 12 px muted label
+/// column and 12.5 px primary value, separated by hairline dividers.
 fn host_key_detail_row(label: &'static str, value: &str, theme: &Theme) -> Div {
     div()
         .flex()
@@ -3605,11 +3612,13 @@ fn host_key_detail_row(label: &'static str, value: &str, theme: &Theme) -> Div {
         .items_start()
         .gap_3()
         .w_full()
+        .px(px(14.0))
+        .py(px(8.0))
         .child(
             div()
-                .w(px(92.0))
+                .w(px(88.0))
                 .flex_none()
-                .text_xs()
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(label),
         )
@@ -3617,7 +3626,7 @@ fn host_key_detail_row(label: &'static str, value: &str, theme: &Theme) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .text_xs()
+                .text_size(px(12.5))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(value.to_owned())),
         )
@@ -3644,13 +3653,14 @@ impl PromptFieldMeta {
     }
 }
 
-/// Text field for the multi-method prompt: masked (`Role::PasswordInput`) or
-/// plain (`Role::TextInput`), focused accent ring or idle border, and a
-/// disabled state (dimmed, no caret) for fields the current option does not
-/// use — e.g. the passphrase while ssh-agent is on. The accessibility value is
-/// the displayed text only; for masked fields that is the bullet string,
-/// never the plaintext. `display` is what is painted (plaintext or one bullet
-/// per buffer scalar) and `caret` is in those char coordinates.
+/// Text field for the multi-method prompt on the shared 32 px / 6 px radius
+/// control surface: masked (`Role::PasswordInput`) or plain
+/// (`Role::TextInput`), focused accent ring or idle border, and a disabled
+/// state (dimmed, no caret) for fields the current option does not use — e.g.
+/// the passphrase while ssh-agent is on. The accessibility value is the
+/// displayed text only; for masked fields that is the bullet string, never the
+/// plaintext. `display` is what is painted (plaintext or one bullet per buffer
+/// scalar) and `caret` is in those char coordinates.
 fn auth_prompt_field(
     meta: PromptFieldMeta,
     display: &str,
@@ -3670,7 +3680,7 @@ fn auth_prompt_field(
     } else {
         Role::TextInput
     };
-    let mut field = div()
+    let mut field = settings_style::form_control_surface(theme, enabled && focused)
         .id(id)
         .role(role)
         .aria_label(aria_label)
@@ -3678,23 +3688,6 @@ fn auth_prompt_field(
     if !display.is_empty() {
         field = field.aria_value(SharedString::from(display.to_owned()));
     }
-    let mut field = field
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .w_full()
-        .min_h(px(32.0))
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(if enabled && focused {
-            theme.focus_ring
-        } else {
-            theme.input_border
-        });
     if !enabled {
         field = field.opacity(0.5);
     }
@@ -3753,57 +3746,11 @@ fn auth_prompt_field(
     field
 }
 
-/// Error banner for the multi-method prompt: Host problem text and the
-/// "no usable method" message use the same critical wash + warning icon as
-/// the master-unlock error and the host-key MITM warning.
+/// Error / problem banner for the multi-method prompt: Host problem text and
+/// the "no usable method" message use the same critical tonal banner as the
+/// master-unlock error and the host-key MITM warning.
 fn auth_problem_banner(text: &str, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .w_full()
-        .p_2()
-        .rounded_md()
-        .bg(theme.critical.opacity(0.10))
-        .border_1()
-        .border_color(theme.critical.opacity(0.45))
-        .child(
-            div()
-                .flex_none()
-                .child(icons::icon("warning", 14.0, theme.critical)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.critical)
-                .child(SharedString::from(text.to_owned())),
-        )
-}
-
-/// Small v2 switch used by the ssh-agent row (32 × 18 pill, accent when on).
-fn prompt_switch(theme: &Theme, on: bool) -> Div {
-    div()
-        .flex_none()
-        .w(px(32.0))
-        .h(px(18.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(if on { theme.accent } else { theme.control_bg })
-        .border_1()
-        .border_color(if on { theme.accent } else { theme.border })
-        .flex()
-        .flex_row()
-        .items_center()
-        .when(on, |el| el.justify_end())
-        .when(!on, |el| el.justify_start())
-        .child(div().size(px(12.0)).rounded_full().bg(if on {
-            theme.accent_text
-        } else {
-            theme.text_muted
-        }))
+    auth_warning_banner(SharedString::from(text.to_owned()), theme)
 }
 
 /// "Remember password" checkbox: the whole row is the hit target
@@ -3819,32 +3766,27 @@ fn auth_prompt_remember_row(
 ) -> Stateful<Div> {
     let checkbox = div()
         .flex_none()
-        .size(px(14.0))
+        .size(px(16.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded_sm()
+        .rounded(px(4.0))
         .border_1()
-        .border_color(if remember { theme.accent } else { theme.border })
+        .border_color(if remember {
+            theme.accent
+        } else {
+            theme.input_border
+        })
         .bg(if remember {
             theme.accent
         } else {
             theme.input_bg
         })
-        .text_size(px(10.0))
-        .text_color(theme.accent_text)
-        .when(remember, |el| el.child("✓"));
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .w_full()
-        .py_1();
-    if focused {
-        row = row.bg(theme.hover_bg);
-    }
-    row.id("auth-prompt-remember-row")
+        .when(remember, |el| {
+            el.child(icons::icon("check", 11.0, theme.accent_text))
+        });
+    div()
+        .id("auth-prompt-remember-row")
         .role(Role::CheckBox)
         .aria_label(auth_tr("Remember password (checkbox)"))
         .aria_toggled(if remember {
@@ -3852,6 +3794,21 @@ fn auth_prompt_remember_row(
         } else {
             Toggled::False
         })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .px(px(6.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if focused {
+            theme.focus_ring
+        } else {
+            rgba(0x00000000)
+        })
+        .when(focused, |el| el.bg(theme.hover_bg))
         .cursor_pointer()
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
@@ -3865,21 +3822,23 @@ fn auth_prompt_remember_row(
         .child(
             div()
                 .flex_1()
-                .text_xs()
+                .text_size(px(12.5))
                 .text_color(theme.text_secondary)
                 .child(auth_tr("Remember password")),
         )
         .child(
             div()
-                .text_xs()
+                .flex_none()
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(auth_tr("Saved when you connect.")),
         )
 }
 
-/// Password / Public key / Keyboard interactive segmented chooser. Only
-/// rendered when more than one usable method is offered; each segment sends
-/// its Host method index via `select_auth_prompt_method([index])`.
+/// Password / Public key / Keyboard interactive segmented chooser on a 32 px
+/// recessed track. Only rendered when more than one usable method is offered;
+/// each segment sends its Host method index via
+/// `select_auth_prompt_method([index])`.
 fn auth_prompt_method_chooser(
     view: &AuthView,
     methods: &[PromptMethod],
@@ -3893,8 +3852,8 @@ fn auth_prompt_method_chooser(
         .items_center()
         .gap_0p5()
         .w_full()
-        .p_0p5()
-        .rounded_md()
+        .p(px(2.0))
+        .rounded(px(8.0))
         .bg(theme.control_bg)
         .border_1()
         .border_color(theme.border);
@@ -3916,13 +3875,13 @@ fn auth_prompt_method_chooser(
             .flex()
             .items_center()
             .justify_center()
-            .rounded_sm()
-            .text_xs()
+            .rounded(px(6.0))
+            .text_size(px(12.5))
             .cursor_pointer()
             .when(selected, |el| {
                 el.bg(theme.accent_soft)
                     .text_color(theme.accent)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
             })
             .when(!selected, |el| {
                 el.text_color(theme.text_secondary)
@@ -3960,20 +3919,20 @@ fn auth_prompt_key_list(
         .flex_col()
         .gap_0p5()
         .w_full()
-        .max_h(px(240.0))
-        .p_1()
-        .rounded_md()
+        .max_h(px(180.0))
+        .p(px(2.0))
+        .rounded(px(8.0))
         .bg(theme.input_bg)
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.input_border)
         .overflow_y_scroll();
     if view.auth_prompt_key_options.is_empty() {
         return list.child(
             div()
                 .w_full()
-                .px_2()
-                .py_2()
-                .text_xs()
+                .px(px(8.0))
+                .py(px(8.0))
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(auth_tr(
                     "No managed private key is configured. Enable ssh-agent, or add a key to the Host.",
@@ -3996,11 +3955,16 @@ fn auth_prompt_key_list(
             .items_center()
             .gap_2()
             .w_full()
-            .px_2()
-            .py_1p5()
-            .rounded_sm()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if focused {
+                theme.focus_ring
+            } else {
+                rgba(0x00000000)
+            })
             .when(selected, |el| el.bg(theme.accent_soft))
-            .when(focused, |el| el.border_1().border_color(theme.focus_ring))
             .child(
                 div()
                     .flex()
@@ -4009,9 +3973,9 @@ fn auth_prompt_key_list(
                     .min_w_0()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.5))
                             .text_color(theme.text_primary)
-                            .when(selected, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                            .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
                             .child(SharedString::from(option.label.clone())),
                     )
                     .child(accessibility::with_tooltip(
@@ -4019,7 +3983,7 @@ fn auth_prompt_key_list(
                             .id(SharedString::from(format!(
                                 "auth-prompt-key-detail-{index}"
                             )))
-                            .text_xs()
+                            .text_size(px(11.5))
                             .text_color(theme.text_muted)
                             .font_family("Consolas")
                             .truncate()
@@ -4049,8 +4013,9 @@ fn auth_prompt_key_list(
     list
 }
 
-/// ssh-agent row: whole row is the hit target (`Role::Switch` +
-/// `aria_toggled`); toggling sends `toggle_auth_prompt_use_agent([!current])`.
+/// ssh-agent row with the shared 36 × 20 switch: whole row is the hit target
+/// (`Role::Switch` + `aria_toggled`); toggling sends
+/// `toggle_auth_prompt_use_agent([!current])`.
 fn auth_prompt_agent_row(
     use_agent: bool,
     focused: bool,
@@ -4071,9 +4036,16 @@ fn auth_prompt_agent_row(
         .items_center()
         .gap_2()
         .w_full()
-        .py_1()
-        .rounded_sm()
-        .when(focused, |el| el.border_1().border_color(theme.focus_ring))
+        .px(px(6.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if focused {
+            theme.focus_ring
+        } else {
+            rgba(0x00000000)
+        })
+        .when(focused, |el| el.bg(theme.hover_bg))
         .cursor_pointer()
         .hover(|style| style.bg(theme.hover_bg))
         .on_mouse_down(
@@ -4088,13 +4060,14 @@ fn auth_prompt_agent_row(
         .child(
             div()
                 .flex_1()
-                .text_xs()
+                .text_size(px(12.5))
                 .text_color(theme.text_secondary)
                 .child(auth_tr("ssh-agent")),
         )
         .child(
             div()
-                .text_xs()
+                .flex_none()
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(if use_agent {
                     auth_tr("Use")
@@ -4102,7 +4075,7 @@ fn auth_prompt_agent_row(
                     auth_tr("Don't use")
                 }),
         )
-        .child(prompt_switch(theme, use_agent))
+        .child(settings_style::switch_control(theme, use_agent))
 }
 
 /// Password method body: masked local field + interactive Remember checkbox.
@@ -4113,22 +4086,19 @@ fn auth_prompt_password_section(
     state: &AuthDialogsState,
     theme: &Theme,
     cx: &mut Context<ShellView>,
+    embedded: bool,
 ) -> Div {
     let masked = masked_password(&state.prompt_password);
     let stop = auth_prompt_effective_stop(view, state);
     let remember_focused = stop == AuthPromptStop::Remember;
     let field_focused = stop.is_body() && !remember_focused;
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .w_full()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .child(auth_tr("Password")),
-        )
+    let section = if embedded {
+        settings_style::group(theme).p(px(12.0)).gap_2()
+    } else {
+        div().flex().flex_col().gap_2().w_full()
+    };
+    section
+        .child(auth_field_label(auth_tr("Password"), "", theme))
         .child(
             auth_prompt_field(
                 PromptFieldMeta::new(
@@ -4282,13 +4252,14 @@ mod key_picker {
 
 /// Public-key method body: managed-key list + current selection label,
 /// native-picker "Browse…" for a key file, masked passphrase field and
-/// ssh-agent switch. The list, Browse and passphrase are disabled while
-/// ssh-agent is on.
+/// ssh-agent switch, grouped in one card on the full-bleed page. The list,
+/// Browse and passphrase are disabled while ssh-agent is on.
 fn auth_prompt_publickey_section(
     view: &AuthView,
     state: &AuthDialogsState,
     theme: &Theme,
     cx: &mut Context<ShellView>,
+    embedded: bool,
 ) -> Div {
     let use_agent = view.auth_prompt_use_agent;
     let masked = masked_password(&state.prompt_passphrase);
@@ -4309,106 +4280,83 @@ fn auth_prompt_publickey_section(
     } else {
         selected_label
     };
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .w_full()
+    let section = if embedded {
+        settings_style::group(theme).p(px(12.0)).gap_2()
+    } else {
+        div().flex().flex_col().gap_2().w_full()
+    };
+    section
+        .child(auth_field_label(auth_tr("Private key"), "", theme))
+        .child(auth_prompt_key_list(view, focused_key, theme, cx))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(auth_tr("Private key")),
-                )
-                .child(auth_prompt_key_list(view, focused_key, theme, cx))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(label_text)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .w_full()
-                        .child(auth_button(
-                            "auth-prompt-browse-key",
-                            "Browse…",
-                            AuthButtonKind::Secondary,
-                            browse_enabled,
-                            stop == AuthPromptStop::Browse,
-                            theme,
-                            cx,
-                            |this, window, cx| {
-                                this.auth_dialogs.prompt_stop = AuthPromptStop::Browse;
-                                this.auth_dialogs.prompt_remember_focus = false;
-                                this.auth_prompt_browse_key(window, cx);
-                                cx.notify();
-                            },
-                        )),
-                ),
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(label_text)),
         )
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
+                .flex_row()
+                .items_center()
+                .gap_2()
                 .w_full()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(auth_tr("Key passphrase")),
-                )
-                .child(
-                    auth_prompt_field(
-                        PromptFieldMeta::new(
-                            "auth-prompt-passphrase",
-                            auth_tr("Key passphrase"),
-                            auth_tr("Optional"),
-                        ),
-                        &masked,
-                        state.prompt_passphrase_caret,
-                        true,
-                        !use_agent && body_focused,
-                        !use_agent,
-                        theme,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            if !this.state().auth.auth_prompt_use_agent
-                                && this.auth_dialogs.prompt_stop != AuthPromptStop::Field
-                            {
-                                this.auth_dialogs.prompt_stop = AuthPromptStop::Field;
-                                this.auth_dialogs.prompt_remember_focus = false;
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.open_text_context_menu(
-                                crate::view::text_context_menu::TextMenuTarget::AuthField,
-                                ev.position.x.as_f32(),
-                                ev.position.y.as_f32(),
-                                cx,
-                            );
-                        }),
-                    ),
+                .child(auth_button(
+                    "auth-prompt-browse-key",
+                    "Browse…",
+                    AuthButtonKind::Secondary,
+                    browse_enabled,
+                    stop == AuthPromptStop::Browse,
+                    theme,
+                    cx,
+                    |this, window, cx| {
+                        this.auth_dialogs.prompt_stop = AuthPromptStop::Browse;
+                        this.auth_dialogs.prompt_remember_focus = false;
+                        this.auth_prompt_browse_key(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(auth_field_label(auth_tr("Key passphrase"), "", theme))
+        .child(
+            auth_prompt_field(
+                PromptFieldMeta::new(
+                    "auth-prompt-passphrase",
+                    auth_tr("Key passphrase"),
+                    auth_tr("Optional"),
                 ),
+                &masked,
+                state.prompt_passphrase_caret,
+                true,
+                !use_agent && body_focused,
+                !use_agent,
+                theme,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    if !this.state().auth.auth_prompt_use_agent
+                        && this.auth_dialogs.prompt_stop != AuthPromptStop::Field
+                    {
+                        this.auth_dialogs.prompt_stop = AuthPromptStop::Field;
+                        this.auth_dialogs.prompt_remember_focus = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.open_text_context_menu(
+                        crate::view::text_context_menu::TextMenuTarget::AuthField,
+                        ev.position.x.as_f32(),
+                        ev.position.y.as_f32(),
+                        cx,
+                    );
+                }),
+            ),
         )
         .child(auth_prompt_agent_row(
             use_agent,
@@ -4422,12 +4370,14 @@ fn auth_prompt_publickey_section(
 /// marker), challenge name / instruction, then one labelled field per prompt.
 /// `echo == false` fields are masked; `echo == true` fields are plain text.
 /// The focused field carries the accent ring/caret; clicking a field or
-/// Tab / Shift+Tab / Up / Down moves focus.
+/// Tab / Shift+Tab / Up / Down moves focus. The questions sit in one grouped
+/// card on the full-bleed page.
 fn auth_prompt_keyboard_section(
     view: &AuthView,
     state: &AuthDialogsState,
     theme: &Theme,
     cx: &mut Context<ShellView>,
+    embedded: bool,
 ) -> Div {
     let prompts = &view.auth_prompt_challenge_prompts;
     let focus = if prompts.is_empty() {
@@ -4442,7 +4392,7 @@ fn auth_prompt_keyboard_section(
         section = section.child(
             div()
                 .w_full()
-                .text_xs()
+                .text_size(px(11.5))
                 .text_color(theme.text_muted)
                 .child(SharedString::from(round)),
         );
@@ -4452,8 +4402,8 @@ fn auth_prompt_keyboard_section(
         section = section.child(
             div()
                 .w_full()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(SharedString::from(name.to_owned())),
         );
@@ -4463,7 +4413,7 @@ fn auth_prompt_keyboard_section(
         section = section.child(
             div()
                 .w_full()
-                .text_xs()
+                .text_size(px(12.5))
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(instruction.to_owned())),
         );
@@ -4472,11 +4422,16 @@ fn auth_prompt_keyboard_section(
         return section.child(
             div()
                 .w_full()
-                .text_xs()
+                .text_size(px(12.5))
                 .text_color(theme.text_muted)
                 .child(auth_tr("Waiting for the server challenge…")),
         );
     }
+    let mut group = if embedded {
+        settings_style::group(theme).p(px(12.0)).gap_2()
+    } else {
+        div().flex().flex_col().gap_2().w_full()
+    };
     for (index, question) in prompts.iter().enumerate() {
         let answer = state
             .prompt_answers
@@ -4529,23 +4484,21 @@ fn auth_prompt_keyboard_section(
                 );
             }),
         );
-        section = section.child(
+        group = group.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_1p5()
                 .w_full()
-                .child(
-                    div()
-                        .w_full()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(SharedString::from(question.text.clone())),
-                )
+                .child(auth_field_label(
+                    SharedString::from(question.text.clone()),
+                    "",
+                    theme,
+                ))
                 .child(field),
         );
     }
-    section
+    section.child(group)
 }
 
 // ---------------------------------------------------------------------------
@@ -5467,9 +5420,11 @@ impl ShellView {
         }
     }
 
-    /// Password prompt: full-window scrim + centered card showing the
-    /// Host-provided target text, a masked password field, the "not saved"
-    /// note and Cancel / Connect (Connect disabled while the buffer is empty).
+    /// Password prompt: full-bleed page (native Auth window) or floating modal
+    /// card. The header carries the title plus the one-line Host target
+    /// sentence; the body is one 10 px card with the masked password field and
+    /// the "not saved" note; the footer holds Cancel / Connect (Connect stays
+    /// disabled while the buffer is empty).
     fn password_prompt_overlay(
         &mut self,
         theme: &Theme,
@@ -5481,8 +5436,96 @@ impl ShellView {
         let masked = masked_password(&self.auth_dialogs.password_input);
         let can_connect = !self.auth_dialogs.password_input.is_empty();
         let focus = self.auth_dialogs.password_focus;
+        // One-line description: the Host target stays verbatim inside the
+        // sentence; an empty target falls back to the generic prompt.
+        let description: SharedString = if host_text.is_empty() {
+            SharedString::from(auth_tr("Enter the password to continue."))
+        } else {
+            SharedString::from(auth_fmt(
+                "Enter the password for {0} to connect.",
+                &[&host_text],
+            ))
+        };
+        let header = auth_dialog_header(
+            "shield",
+            DialogBadgeTone::Accent,
+            auth_tr("Password required"),
+            description,
+            "auth-password-close",
+            AuthModal::Password,
+            true,
+            theme,
+            cx,
+            embedded,
+        );
 
-        let mut card = auth_card(
+        let mut group = auth_body_group(theme, embedded);
+        group = group
+            .child(auth_field_label(
+                auth_tr("Password"),
+                auth_tr("Used for this connection only."),
+                theme,
+            ))
+            .child(
+                secret_field_with_focus(
+                    "auth-password-input",
+                    &masked,
+                    self.auth_dialogs.password_input_caret,
+                    "Password",
+                    "Password",
+                    focus == PasswordPromptFocus::Password,
+                    theme,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        if this.auth_dialogs.password_focus != PasswordPromptFocus::Password {
+                            this.auth_dialogs.password_focus = PasswordPromptFocus::Password;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.open_text_context_menu(
+                            crate::view::text_context_menu::TextMenuTarget::AuthField,
+                            ev.position.x.as_f32(),
+                            ev.position.y.as_f32(),
+                            cx,
+                        );
+                    }),
+                ),
+            );
+
+        let body = auth_dialog_body("auth-password-body", embedded).child(group);
+        let footer = auth_dialog_footer(embedded, theme)
+            .child(auth_button(
+                "auth-password-cancel",
+                "Cancel",
+                AuthButtonKind::Secondary,
+                true,
+                focus == PasswordPromptFocus::Cancel,
+                theme,
+                cx,
+                |this, window, cx| {
+                    this.cancel_auth_modal(AuthModal::Password, window, cx);
+                },
+            ))
+            .child(auth_button(
+                "auth-password-connect",
+                "Connect",
+                AuthButtonKind::Primary,
+                can_connect,
+                focus == PasswordPromptFocus::Connect,
+                theme,
+                cx,
+                |this, window, cx| this.submit_password_input(window, cx),
+            ));
+
+        let card = auth_card(
             "auth-password-card",
             auth_tr("Password required"),
             460.0,
@@ -5490,111 +5533,9 @@ impl ShellView {
             cx,
             embedded,
         )
-        .child(auth_header(
-            auth_tr("Password required"),
-            theme.text_primary,
-            "auth-password-close",
-            AuthModal::Password,
-            theme,
-            cx,
-            embedded,
-        ));
-        if !host_text.is_empty() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .text_size(px(14.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(host_text)),
-            );
-        }
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(auth_tr("Password")),
-                    )
-                    .child(
-                        secret_field_with_focus(
-                            "auth-password-input",
-                            &masked,
-                            self.auth_dialogs.password_input_caret,
-                            "Password",
-                            "Password",
-                            focus == PasswordPromptFocus::Password,
-                            theme,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                if this.auth_dialogs.password_focus != PasswordPromptFocus::Password
-                                {
-                                    this.auth_dialogs.password_focus =
-                                        PasswordPromptFocus::Password;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
-                                cx.stop_propagation();
-                                this.open_text_context_menu(
-                                    crate::view::text_context_menu::TextMenuTarget::AuthField,
-                                    ev.position.x.as_f32(),
-                                    ev.position.y.as_f32(),
-                                    cx,
-                                );
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(auth_tr("Used for this connection only.")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .w_full()
-                    .child(auth_button(
-                        "auth-password-cancel",
-                        "Cancel",
-                        AuthButtonKind::Secondary,
-                        true,
-                        focus == PasswordPromptFocus::Cancel,
-                        theme,
-                        cx,
-                        |this, window, cx| {
-                            this.cancel_auth_modal(AuthModal::Password, window, cx);
-                        },
-                    ))
-                    .child(auth_button(
-                        "auth-password-connect",
-                        "Connect",
-                        AuthButtonKind::Primary,
-                        can_connect,
-                        focus == PasswordPromptFocus::Connect,
-                        theme,
-                        cx,
-                        |this, window, cx| this.submit_password_input(window, cx),
-                    )),
-            );
+        .child(header)
+        .child(body)
+        .child(footer);
 
         auth_scrim(
             "auth-password-scrim",
@@ -5621,70 +5562,56 @@ impl ShellView {
         let kind = HostKeyKind::from_mode_text(&view.host_key_prompt_mode_text);
         let changed = kind.is_changed();
         let title = auth_tr(kind.title());
-        let lead = host_key_lead_label(kind, &view.host_key_prompt_target_text);
         let focus = self.auth_dialogs.host_key_focus;
+        // One-line description: the Host target verbatim when projected, else
+        // the short verification instruction. The structured card below keeps
+        // the fingerprint facts; the Host-composed restatement stays in the
+        // Copy Details payload instead of repeating every row on screen.
+        let target = view.host_key_prompt_target_text.trim();
+        let description: SharedString = if target.is_empty() {
+            SharedString::from(auth_tr("Verify the host key before continuing."))
+        } else {
+            SharedString::from(target.to_owned())
+        };
+        let header = auth_dialog_header(
+            if changed { "warning" } else { "shield" },
+            if changed {
+                DialogBadgeTone::Critical
+            } else {
+                DialogBadgeTone::Accent
+            },
+            title,
+            description,
+            "auth-host-key-close",
+            AuthModal::HostKey,
+            true,
+            theme,
+            cx,
+            embedded,
+        );
 
-        let mut card = auth_card("auth-host-key-card", title, 560.0, theme, cx, embedded)
-            .child(auth_header(
-                title,
-                if changed {
-                    theme.critical
-                } else {
-                    theme.text_primary
-                },
-                "auth-host-key-close",
-                AuthModal::HostKey,
-                theme,
-                cx,
-                embedded,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if changed {
-                        theme.critical
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(SharedString::from(lead)),
-            );
-
+        let mut body = auth_dialog_body("auth-host-key-body", embedded);
         if changed {
-            card = card.child(host_key_warning_banner(theme));
+            body = body.child(host_key_warning_banner(theme));
         }
 
-        // The Host-composed body is rebuilt from the projected fields in
-        // zh-CN (English keeps the Host sentence verbatim); the structured
-        // rows below make the facts scannable.
-        let prompt_text = host_key_prompt_display(&view);
-        if !prompt_text.is_empty() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(prompt_text)),
-            );
-        }
-
-        let rows = host_key_details_rows(&view);
+        // Verification rows in one 10 px card with hairline dividers. The
+        // Target row is already the page description, so it is not repeated.
+        let rows: Vec<(&'static str, String)> = host_key_details_rows(&view)
+            .into_iter()
+            .filter(|(label, _)| *label != "Target")
+            .collect();
         if !rows.is_empty() {
-            let mut details = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .p_3()
-                .rounded_md()
-                .bg(theme.input_bg)
-                .border_1()
-                .border_color(theme.border);
+            let mut details = settings_style::group(theme);
+            let mut first = true;
             for (label, value) in rows {
+                if !first {
+                    details = details.child(settings_style::divider(theme));
+                }
+                first = false;
                 details = details.child(host_key_detail_row(auth_tr(label), &value, theme));
             }
-            card = card.child(details);
+            body = body.child(details);
         }
 
         // Footer: safe action first (Cancel Connection), then the explicit
@@ -5722,14 +5649,7 @@ impl ShellView {
                 this.dispatch(trust_host_key_and_save_action(), window, cx);
             },
         );
-        let mut footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .w_full()
-            .child(cancel);
+        let mut footer = auth_dialog_footer(embedded, theme).child(cancel);
         if actions.trust_once {
             footer = footer.child(auth_button(
                 "auth-host-key-trust-once",
@@ -5759,7 +5679,10 @@ impl ShellView {
                 },
             ));
         }
-        card = card.child(footer.child(save));
+        let card = auth_card("auth-host-key-card", title, 560.0, theme, cx, embedded)
+            .child(header)
+            .child(body)
+            .child(footer.child(save));
 
         auth_scrim(
             "auth-host-key-scrim",
@@ -5795,60 +5718,20 @@ impl ShellView {
         let error_text = master_unlock_error_text(&view.master_unlock_error_text)
             .map(master_unlock_error_display);
 
-        let mut card = auth_card(
-            "auth-master-unlock-card",
+        let header = auth_dialog_header(
+            "shield",
+            DialogBadgeTone::Accent,
             auth_tr("Master Password Required"),
-            460.0,
-            theme,
-            cx,
-            embedded,
-        )
-        .child(auth_header(
-            auth_tr("Master Password Required"),
-            theme.text_primary,
+            auth_tr("Enter your master password."),
             "auth-master-unlock-close",
             AuthModal::MasterUnlock,
+            true,
             theme,
             cx,
             embedded,
-        ))
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.text_primary)
-                .child(auth_tr("Enter your master password.")),
         );
 
-        if let Some(error) = error_text {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .w_full()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme.critical.opacity(0.10))
-                    .border_1()
-                    .border_color(theme.critical.opacity(0.45))
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(icons::icon("warning", 14.0, theme.critical)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.critical)
-                            .child(SharedString::from(error)),
-                    ),
-            );
-        }
-
-        card = card.child(
+        let mut group = auth_body_group(theme, embedded).child(
             secret_field_with_focus(
                 "auth-master-unlock-input",
                 &masked,
@@ -5881,14 +5764,13 @@ impl ShellView {
                 }),
             ),
         );
+        if let Some(error) = error_text {
+            group = group.child(auth_warning_banner(SharedString::from(error), theme));
+        }
+        let body = auth_dialog_body("auth-master-unlock-body", embedded).child(group);
 
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
+        let footer = auth_dialog_footer(embedded, theme)
             .justify_between()
-            .gap_2()
-            .w_full()
             .child(auth_button_labeled(
                 "auth-master-unlock-forgot",
                 auth_tr("Forgot password?"),
@@ -5931,7 +5813,18 @@ impl ShellView {
                         |this, window, cx| this.submit_master_unlock_input(window, cx),
                     )),
             );
-        card = card.child(footer);
+
+        let card = auth_card(
+            "auth-master-unlock-card",
+            auth_tr("Master Password Required"),
+            460.0,
+            theme,
+            cx,
+            embedded,
+        )
+        .child(header)
+        .child(body)
+        .child(footer);
 
         auth_scrim(
             "auth-master-unlock-scrim",
@@ -5951,14 +5844,15 @@ impl ShellView {
     /// modal / Settings stay projected underneath and return when the
     /// sub-dialog closes.
     ///
-    /// * `reset`: **no input fields** and no secret. Title `重置主密码？`,
-    ///   `MASTER_RESET_WARNING`, then `取消` + explicit red `重置`.
-    /// * `set`: lead, masked New + Confirm fields, the 8-character helper and
-    ///   the no-recovery warning, then `取消` + primary `设置`.
-    /// * `change`: lead, masked Current + New + Confirm fields and the
-    ///   8-character helper, then `取消` + primary `更改`.
-    /// * `remove`: lead, masked Current field, `MASTER_REMOVE_WARNING`, then
-    ///   `取消` + explicit red `移除`.
+    /// * `reset`: **no input fields** and no secret. Title `重置主密码？`, the
+    ///   `MASTER_RESET_WARNING` banner, then `取消` + explicit red `重置`.
+    /// * `set`: description, masked New + Confirm fields (the 8-character rule
+    ///   on the New label row), the no-recovery caution, then `取消` + primary
+    ///   `设置`.
+    /// * `change`: description, masked Current + New + Confirm fields (same
+    ///   rule), then `取消` + primary `更改`.
+    /// * `remove`: masked Current field + the `MASTER_REMOVE_WARNING` caution,
+    ///   then `取消` + explicit red `移除`.
     ///
     /// Every field renders one bullet per character and exposes only bullets to
     /// accessibility; the raw buffers never reach the render layer. The focused
@@ -5999,47 +5893,45 @@ impl ShellView {
             auth_tr("Cancel and return to Settings")
         };
 
-        let mut card = auth_card(
-            master_dialog_card_id(kind),
+        let description: SharedString = match kind {
+            MasterDialogKind::Set => SharedString::from(auth_tr(
+                "The master password encrypts saved sessions and keys.",
+            )),
+            MasterDialogKind::Change => SharedString::from(auth_tr(
+                "Enter your current master password, then choose a new one.",
+            )),
+            // Title + the Current field label already say what to enter, and
+            // the 260 px native window must keep the consequence visible.
+            MasterDialogKind::Remove | MasterDialogKind::Reset => SharedString::from(""),
+        };
+        let tonal = kind.is_destructive();
+        let header = auth_dialog_header(
+            if tonal { "warning" } else { "shield" },
+            if tonal {
+                DialogBadgeTone::Critical
+            } else {
+                DialogBadgeTone::Accent
+            },
             title,
-            460.0,
+            description,
+            "auth-master-dialog-close",
+            AuthModal::MasterDialog,
+            !pending,
             theme,
             cx,
             embedded,
-        )
-        .child(master_dialog_header(
-            kind, title, pending, theme, cx, embedded,
-        ));
+        );
+        let mut body = auth_dialog_body("auth-master-dialog-body", embedded);
 
         if kind == MasterDialogKind::Reset {
-            // The confirmation keeps its existing order: warning, then error.
-            card = card.child(master_dialog_warning_banner(MASTER_RESET_WARNING, theme));
+            // Destructive confirmation: the consequences first, then any error.
+            body = body.child(master_dialog_warning_banner(MASTER_RESET_WARNING, theme));
             if let Some(error) = error_text {
-                card = card.child(auth_problem_banner(&error, theme));
+                body = body.child(auth_problem_banner(&error, theme));
             }
         } else {
-            let lead = match kind {
-                MasterDialogKind::Set => {
-                    Some("The master password encrypts saved sessions and keys.")
-                }
-                MasterDialogKind::Change => {
-                    Some("Enter your current master password, then choose a new one.")
-                }
-                MasterDialogKind::Remove => {
-                    Some("Enter your current master password to remove the master password.")
-                }
-                MasterDialogKind::Reset => None,
-            };
-            if let Some(lead) = lead {
-                card = card.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.text_primary)
-                        .child(auth_tr(lead)),
-                );
-            }
             if let Some(error) = error_text {
-                card = card.child(auth_problem_banner(&error, theme));
+                body = body.child(auth_problem_banner(&error, theme));
             }
 
             // Masked fields for this kind (Current, New, Confirm as applicable).
@@ -6048,10 +5940,21 @@ impl ShellView {
             let fields = master_dialog_fields(kind);
             if !fields.is_empty() {
                 let focus = self.auth_dialogs.focused_master_field(kind);
-                let mut group = div().flex().flex_col().gap_2().w_full();
+                let mut group = if embedded {
+                    settings_style::group(theme).p(px(12.0)).gap_2()
+                } else {
+                    div().flex().flex_col().gap_2().w_full()
+                };
                 for field in fields {
                     let masked = masked_password(self.auth_dialogs.master_dialog_text(*field));
                     let focused = button_focus.is_none() && focus == *field;
+                    // The 8-character rule sits on the New field's label row,
+                    // so it stays visible while typing without another line.
+                    let hint = if kind.needs_new() && *field == MasterDialogField::New {
+                        auth_tr("At least 8 characters.")
+                    } else {
+                        ""
+                    };
                     let el = secret_field_with_focus(
                         master_dialog_field_id(*field),
                         &masked,
@@ -6091,56 +5994,31 @@ impl ShellView {
                             );
                         }),
                     );
-                    group = group.child(el);
+                    group = group.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .w_full()
+                            .child(auth_field_label(auth_tr(field.label()), hint, theme))
+                            .child(el),
+                    );
                 }
-                card = card.child(group);
+                body = body.child(group);
             }
 
-            if kind.needs_new() {
-                card = card.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(auth_tr("At least 8 characters.")),
-                );
-            }
             if kind == MasterDialogKind::Set {
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap_2()
-                        .w_full()
-                        .child(div().flex_none().child(icons::icon(
-                            "warning",
-                            14.0,
-                            theme.critical,
-                        )))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(theme.critical)
-                                .child(auth_tr(
-                                    "If you forget the master password it cannot be recovered.",
-                                )),
-                        ),
-                );
+                body = body.child(auth_caution_note(
+                    auth_tr("If you forget the master password it cannot be recovered."),
+                    theme,
+                ));
             }
             if kind == MasterDialogKind::Remove {
-                card = card.child(master_dialog_warning_banner(MASTER_REMOVE_WARNING, theme));
+                body = body.child(auth_caution_note(auth_tr(MASTER_REMOVE_WARNING), theme));
             }
         }
 
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .w_full()
+        let footer = auth_dialog_footer(embedded, theme)
             .child(auth_button_labeled(
                 "auth-master-dialog-cancel",
                 auth_tr("Cancel"),
@@ -6174,7 +6052,18 @@ impl ShellView {
                     }
                 },
             ));
-        card = card.child(footer);
+
+        let card = auth_card(
+            master_dialog_card_id(kind),
+            title,
+            460.0,
+            theme,
+            cx,
+            embedded,
+        )
+        .child(header)
+        .child(body)
+        .child(footer);
 
         auth_scrim(
             master_dialog_scrim_id(kind),
@@ -6669,10 +6558,11 @@ impl ShellView {
         cx.notify();
     }
 
-    /// Multi-method auth prompt: full-window scrim + centered card, v2 Theme
-    /// and the same chrome as the other auth modals. Body scrolls when the
-    /// key list / challenge questions are tall; header and footer stay
-    /// visible. Esc / scrim / `×` / Cancel -> `cancel_auth_prompt`.
+    /// Multi-method auth prompt: full-bleed page (native Auth window) or
+    /// floating modal card, sharing the other auth modals' chrome. Body
+    /// scrolls when the key list / challenge questions are tall; header and
+    /// footer stay visible. Esc / scrim / close / Cancel ->
+    /// `cancel_auth_prompt`.
     fn auth_prompt_overlay(
         &mut self,
         theme: &Theme,
@@ -6693,27 +6583,8 @@ impl ShellView {
         let problem = view.auth_prompt_problem_text.trim().to_owned();
         let stop = auth_prompt_effective_stop(&view, &self.auth_dialogs);
 
-        let mut body = div()
-            .id("auth-prompt-body")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
+        let mut body = auth_dialog_body("auth-prompt-body", embedded);
 
-        if chooser_visible {
-            body = body.child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(auth_tr(
-                        "Pick a method the server accepts. Switching and retrying keeps what you typed.",
-                    )),
-            );
-        }
         if !problem.is_empty() {
             body = body.child(auth_problem_banner(&problem, theme));
         }
@@ -6743,6 +6614,7 @@ impl ShellView {
                     &self.auth_dialogs,
                     theme,
                     cx,
+                    embedded,
                 ));
             }
             Some(PromptMethod::PublicKey) => {
@@ -6751,6 +6623,7 @@ impl ShellView {
                     &self.auth_dialogs,
                     theme,
                     cx,
+                    embedded,
                 ));
             }
             Some(PromptMethod::KeyboardInteractive) => {
@@ -6759,6 +6632,7 @@ impl ShellView {
                     &self.auth_dialogs,
                     theme,
                     cx,
+                    embedded,
                 ));
             }
             // No usable / visible selected method: the problem banner(s) above
@@ -6766,14 +6640,7 @@ impl ShellView {
             None => {}
         }
 
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .w_full()
-            .flex_none()
+        let footer = auth_dialog_footer(embedded, theme)
             .child(auth_button(
                 "auth-prompt-cancel",
                 "Cancel",
@@ -6795,6 +6662,18 @@ impl ShellView {
                 |this, window, cx| this.submit_auth_prompt_primary(window, cx),
             ));
 
+        let header = auth_dialog_header(
+            "shield",
+            DialogBadgeTone::Accent,
+            title,
+            "",
+            "auth-prompt-close",
+            AuthModal::AuthPrompt,
+            true,
+            theme,
+            cx,
+            embedded,
+        );
         let card = auth_card(
             "auth-prompt-card",
             auth_tr("Authentication required"),
@@ -6803,17 +6682,7 @@ impl ShellView {
             cx,
             embedded,
         )
-        .max_h_full()
-        // Keep the header fixed while the body scrolls.
-        .child(div().flex_none().w_full().child(auth_header(
-            title,
-            theme.text_primary,
-            "auth-prompt-close",
-            AuthModal::AuthPrompt,
-            theme,
-            cx,
-            embedded,
-        )))
+        .child(header)
         .child(body)
         .child(footer);
 

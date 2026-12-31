@@ -1265,7 +1265,7 @@ static TABLE: &[(&str, &str)] = &[
     ("Welcome", "欢迎"),
     ("Whole word", "全字匹配"),
     ("Wide lines", "超宽行"),
-    ("Windows Blue", "Windows 蓝"),
+    ("Mist Blue", "雾蓝"),
     ("Wrap", "自动换行"),
     ("Wraps paste in CSI 200~/201~ for shells that honor bracketed paste.", "对支持括号粘贴的 shell，用 CSI 200~/201~ 包裹粘贴内容。"),
     ("Write", "写入"),
@@ -2548,6 +2548,185 @@ static EXTRA: &[(&str, &str)] = &[
     ("is controlling", "正在控制"),
     ("Exit", "退出"),
     ("End AI control", "结束 AI 控制"),
+    // 2026-12-30 Ink & Paper forms: navigation groups, concise helpers and
+    // shared button labels.
+    ("Application", "应用"),
+    ("Access", "访问"),
+    ("Startup", "启动"),
+    ("Confirmations", "确认"),
+    ("Interface", "界面"),
+    ("Diagnostics", "诊断"),
+    ("Theme", "主题"),
+    ("Terminal appearance", "终端外观"),
+    ("Interaction", "交互"),
+    ("Browsing", "文件浏览"),
+    ("Transfer", "传输"),
+    ("Stored items", "已存条目"),
+    ("Server", "服务器"),
+    ("Permissions", "权限"),
+    ("Status", "状态"),
+    ("Manage…", "管理…"),
+    ("Restore defaults", "恢复默认"),
+    (
+        "Confirmations, language and startup.",
+        "确认提示、语言与启动。",
+    ),
+    (
+        "Theme, accent colour and terminal typography.",
+        "主题、强调色与终端排版。",
+    ),
+    ("Mouse, paste and scrollback.", "鼠标、粘贴与回滚。"),
+    ("Master password and stored items.", "主密码与已存条目。"),
+    (
+        "Local endpoint and AI permissions. Changes apply immediately.",
+        "本地端点与 AI 权限，修改立即生效。",
+    ),
+    ("Logging status and diagnostic paths.", "日志状态与诊断路径。"),
+    ("Defaults for SFTP tabs.", "SFTP 标签页的默认设置。"),
+    ("For new pages only.", "仅新建页面。"),
+    (
+        "Write diagnostic details to log files.",
+        "将诊断详情写入日志文件。",
+    ),
+    (
+        "Preview and edit terminal colour schemes.",
+        "预览并编辑终端配色。",
+    ),
+    ("Fallback for missing glyphs.", "缺字时使用的后备字体。"),
+    (
+        "6–72 px. Applied to open terminals on save.",
+        "6–72 像素，保存后应用于已打开的终端。",
+    ),
+    (
+        "Action for pasted line breaks.",
+        "粘贴内容含换行时的处理方式。",
+    ),
+    (
+        "Reset interaction and scrollback settings.",
+        "恢复交互与回滚默认设置。",
+    ),
+    (
+        "Hidden downloads use the default folder.",
+        "隐藏时使用默认下载目录。",
+    ),
+    (
+        "Leave empty to use Downloads.",
+        "留空则使用系统下载目录。",
+    ),
+    (
+        "Remove stops encryption; Reset deletes protected data.",
+        "移除后停止加密；重置会删除受保护数据。",
+    ),
+    (
+        "Encrypt saved sessions and keys with a master password.",
+        "用主密码加密已保存的会话和密钥。",
+    ),
+    ("Starts the local MCP endpoint.", "启动本地 MCP 端点。"),
+    ("Keep running in tray", "关闭窗口后保留托盘运行"),
+    (
+        "Keeps MCP available after all windows close.",
+        "关闭全部窗口后继续运行 MCP。",
+    ),
+    (
+        "LAN listening needs an API key.",
+        "局域网监听需要 API 密钥。",
+    ),
+    (
+        "1–65535. Enter or Apply saves.",
+        "1–65535，按 Enter 或“应用”保存。",
+    ),
+    (
+        "Hidden. Enter or Save key to submit.",
+        "已隐藏；按 Enter 或“保存密钥”提交。",
+    ),
+    (
+        "Recommended for LAN. Changes replace the key immediately.",
+        "局域网建议设置；修改会立即替换密钥。",
+    ),
+    (
+        "Recommended for LAN. Enable MCP to generate or copy.",
+        "局域网建议设置；启用 MCP 后可生成或复制。",
+    ),
+    (
+        "Let AI use them. Requires View.",
+        "允许 AI 操作用户连接，需先开启“查看”。",
+    ),
+    (
+        "Skip approval for control requests.",
+        "跳过控制请求的确认。",
+    ),
+    ("1–1440 minutes. Enter saves.", "1–1440 分钟，Enter 保存。"),
+    ("1–3600 seconds. Enter saves.", "1–3600 秒，Enter 保存。"),
+    ("MCP listener", "MCP 监听"),
+    (
+        "Connect over HTTP (/mcp) or SSE (/sse).",
+        "通过 HTTP（/mcp）或 SSE（/sse）连接。",
+    ),
+    ("Change it on General.", "在“通用”中更改。"),
+    (
+        "Fix the highlighted field, then save.",
+        "请修正高亮字段后再保存。",
+    ),
+    (
+        "Save failed. Check the settings and try again.",
+        "保存失败，请检查设置后重试。",
+    ),
+    (
+        "Search presets or browse for a font file.",
+        "搜索预设或浏览字体文件。",
+    ),
+    ("Name, protocol and connection.", "名称、协议与连接。"),
+    ("Login credentials and keys.", "登录凭据与密钥。"),
+    ("Proxy for this session.", "此会话使用的代理。"),
+    ("Forwards started on connect.", "连接时启动的转发。"),
+    ("Terminal look for this session.", "此会话的终端外观。"),
+    ("Fixed once saved.", "保存后不可更改。"),
+    (
+        "Force local echoes every keystroke.",
+        "强制本地回显每次按键。",
+    ),
+    ("For this connection.", "仅用于此连接。"),
+    (
+        "Create a folder for saved sessions.",
+        "为已保存会话新建文件夹。",
+    ),
+    (
+        "Defaults inherited by sessions in this folder.",
+        "此文件夹内会话继承的默认设置。",
+    ),
+    ("Leave blank to keep it.", "留空则保留现有值。"),
+    ("Stored as the saved response.", "保存为已保存的响应。"),
+    (
+        "No keys yet. Import one in Private Keys.",
+        "暂无密钥，请在“私钥”中导入。",
+    ),
+    (
+        "Leave blank to keep the saved passphrase.",
+        "留空则保留已保存的口令。",
+    ),
+    (
+        "The SSH agent must hold the key on connect.",
+        "连接时 SSH 代理中须有对应密钥。",
+    ),
+    (
+        "Unknown authentication method. Choose another.",
+        "未知的认证方式，请重新选择。",
+    ),
+    ("Host key entry", "主机密钥条目"),
+    (
+        "host:port <public key or SHA256 fingerprint>",
+        "host:port <公钥或 SHA256 指纹>",
+    ),
+    ("Connection", "连接"),
+    (
+        "Configure how sessions connect through a proxy.",
+        "配置会话如何通过代理连接。",
+    ),
+    (
+        "Local input, including passwords, is logged in plain text.",
+        "本地输入（包括口令）会以明文写入日志。",
+    ),
+    ("Scope", "范围"),
 ];
 
 /// Translate an English UI string to the active GPUI language.

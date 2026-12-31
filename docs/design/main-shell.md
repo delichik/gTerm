@@ -1464,15 +1464,15 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 ### 28.2 共享表单组件与分类
 
 - **组件入口**：`view/settings_style.rs`（保留历史模块名）提供 `group`、`divider`、`toggle_row`、`input_row`、`switch_control`、`form_control_surface`、`form_button`/`FormButtonTone`、`form_footer`、`form_page_header`、`form_section`、`form_content_body`、`form_nav_rail`、`form_nav_header`、`form_nav_group_label`、`form_nav_item`。所有尺寸/间距/颜色来自 `theme.rs` token 和共享常量（导航 188、内容页边 28、控件高 32、按钮高 30、圆角 6/卡片 10）。
-- **骨架**：原生工具窗 full-bleed，左导航 188px + 页头（20px 标题 + 可选 12.5px 说明）+ 可滚动分区（12px 分区标题 + 卡片）+ 56px 左右页脚。内嵌回退保留居中卡片。
+- **骨架**：原生工具窗 full-bleed，左导航 188px + 页头（22px 标题 + 可选 12.5px 说明）+ 可滚动分区（12px 分区标题 + 卡片）+ 56px 左右页脚。内嵌回退保留居中卡片。
 - **字段五类**：Switch（36×20，整行可点，`Role::Switch` + `aria_toggled`）、Choice（32px 触发框 + 下拉浮层）、Value（32px 输入框，240–320px；数字短值 150px，就地一句校验）、Action（30px 主/次/危险按钮）、Info（右对齐只读值）；色板/终端预览为特殊视觉子面板。
 - **Settings 导航信息架构**：`ALL` 重排为 `General → Appearance → Terminal → SFTP → Security → MCP → Advanced`（键盘 ↑↓/Tab 循环同序）；显示分组为「应用 / 访问 / 系统」。Tab 枚举/标签/描述与 `settings_style::form_nav_item` 选择态（2px accent 标记 + accent_soft 底）一致。
 - **页面**：
   - Settings 七页：通用（启动/确认/界面/诊断）、外观（主题/终端外观）、终端（交互/回滚/重置）、SFTP（文件浏览/传输）、安全（主密码/已存条目）、MCP（服务器/权限/状态）、高级（诊断）。
   - Session Editor：统一页头、左导航、分区卡片、32px 输入/选择、30px 按钮、共享页脚；General/Auth 文案精简，字符编码/认证字段仍走 Host 草案。
-  - Folder Editor：原生页头 20px + 一句说明、三组 `form_section` 卡片、32px 输入/选择、30px 按钮、共享页脚；保留页级 Inherit。
-  - Theme Manager 编辑器：20px 页头 + 固定预览区 + Name/Role colors/ANSI colors 卡片 + 共享输入/按钮/页脚；预览功能不动。
-  - Logging：20px 页头、Destination/Options 卡片、32px 输入、共享开关与页脚；Stop Logging 改 Primary（非破坏性操作不占危险语义）。
+  - Folder Editor：原生页头 22px + 一句说明、三组 `form_section` 卡片、32px 输入/选择、30px 按钮、共享页脚；保留页级 Inherit。
+  - Theme Manager 编辑器：22px 页头 + 固定预览区 + Name/Role colors/ANSI colors 卡片 + 共享输入/按钮/页脚；预览功能不动。
+  - Logging：22px 页头、Destination/Options 卡片、32px 输入、共享开关与页脚；Stop Logging 改 Primary（非破坏性操作不占危险语义）。
   - Proxies / Private Keys / Quick Commands / Known Hosts 添加/编辑表单：使用同一页头/分区数量/输入/按钮/页脚/卡片语言；保留各自原生/内嵌尺寸、焦点链、键盘提交、右键文本菜单、Host 动作、错误与测试反馈槽位。
 
 ### 28.3 文案与本地化
@@ -1485,3 +1485,48 @@ eport-phase15-final.md，同一阶段验收不并行）。无 commit。
 - **代码/定向验证**：`cargo check --offline -p yshell-gpui --target-dir target` 通过；`cargo clippy --offline -p yshell-gpui -p yshell-gpui-wire -p yshell-gpui-host -p yshell-ui --all-targets --all-features --target-dir target -- -D warnings` 通过；`cargo test --offline -p yshell-gpui --target-dir target` **1184 passed / 0 failed / 1 ignored**；全 workspace `cargo test --offline --workspace --locked --target-dir target` 全部测试二进制 ok（**2645 passed / 0 failed / 2 ignored**，56 个测试二进制）；`cargo fmt --all -- --check` 通过；最终 `gterm-ui` 构建通过。
 - **实机截图**：证据保存于 `crates/yshell-gpui/docs/form-ink-paper-*.png`，含浅/深色 Settings 通用、外观、Session Editor 通用与 Folder Editor 新建（浅色）；截图使用 `gterm-ui` 构建 + 隔离 `tmp` 配置 + `PrintWindow` 按可见边框裁切（Windows 96 DPI）。
 - **未验证/边界**：仅 Windows 96 DPI 实机；DPI≠1、多屏、macOS/Linux 未验证；Host 数据显示的未知/动态错误文本仍按 Host 原文；Theme Manager 当前 Host 投影只含 Name + 角色色 + ANSI 色，无字体/其他分区；未修改任何协议/后端业务语义。
+
+---
+
+## 29. 2026-12-31 全应用主壳与弹窗视觉升级（用户需求；工作树实现）
+
+> 范围：主窗口全部 chrome（菜单栏、连接工具栏、标签条、工具条、Dock 头/空态、状态栏、菜单/右键、Quick Connect）与弹窗（About、Text/Confirm、CloseTabsConfirm、Find、Keyboard Shortcuts、Auth 认证、MCP 授权/状态 chip，以及 §29.4 的 Sessions Manager、SFTP 深层对话框与关闭确认）。规则见 [`gpui-design-language.md`](gpui-design-language.md) §24/§25；不改协议、Host 动作、焦点/键盘/默认安全选择等语义。
+
+### 29.1 主窗口 chrome
+
+- **尺寸**：菜单栏 34px、连接工具栏 42px、标签条 38px、状态栏 28px、工具条 40px、Dock 头 34px；`state::metrics::{TABBAR_H,STATUS_H}`、`split_workspace::SPLIT_TABBAR_H` 与 shell 常量同步。
+- **菜单栏**：`surface_bg` + 下边发丝线；12.5px medium 标题、28px 高、6px 圆角，hover `hover_bg`、打开/焦点 `accent_soft`；版本号仅为右端 11px `Consolas` muted 文字，不加底、圆角或内边距。
+- **连接工具栏**：`window_bg` 凹槽底 + 下边发丝线；30px 高按钮、7px 圆角、10px 横内边距；`新建连接` 用 `accent_soft` 主入口并带细 accent 边，其他按钮透明底、hover `surface_bg` + hairline；组间 1px 竖分隔；禁用 `text_disabled`。
+- **标签条**：`window_bg` 底 + 下边线；活动标签为 30px 高纸面卡片（`surface_bg` + 1px border + semibold），非活动透明、hover `hover_bg`；关闭 `×` 仍为既有控件（本轮保持行为）；`+` 新标签保持 24px hit。
+- **工具条/Dock**：工具条宽 40px、按钮 30×30/8px 圆角，活动 `accent_soft` + accent 边/图标；Dock 头 34px 带 14px 面板图标 + 12px semibold 标题；空态改为 18px 线框图标（无底框）+ 13px medium 标题（Sessions/Tunnels 等）。
+- **状态栏**：左侧连接状态为 6px 状态点 + 11.5px medium `text_primary` 文字（无胶囊底/边框），目标文字 muted；右侧 11.5px muted 读数，其中网格尺寸与编码用 `Consolas`；REC/SYNC/MCP/数据流沿用真实 Host 投影并继承新 token。
+- **菜单/右键**：沿用统一 8px 圆角浮卡（surface + menu_border + shadow），Quick Connect 下拉等仍走既有键盘/动作与滚动目录。
+
+### 29.2 弹窗与提示
+
+- **共享 `view/dialog_style.rs`**：`modal_card`（12px 圆角、`overlay_bg`、`menu_border`、`shadow_lg`）、`header_badge`（34px，accent/critical/neutral 三态）、`header_text`（19px + 12.5px 说明）、`dialog_header`、`modal_actions`。常规提示只使用 `header_text`；`dialog_header`/徽标仅用于认证、MCP 身份、Quick Connect、危险确认等关键场景。表单 continue 复用 `settings_style::{form_button, form_control_surface, form_footer}`。
+- **Quick Connect（主窗连接层）**：600px 宽、14px 圆角、24px 内边距、`menu_border` + shadow；`link` 34px 徽标 + 22px 标题 + 24px `close` SVG；协议切换改为 32px 高内凹 segmented track（active 纸面 pill + semibold，三个协议项等分轨道）；字段标签 13px、输入 32px/6px 圆角；Connect（主）/Save as Session（次）/Close（次）统一 30px，底部快捷键提示 11.5px muted；全部 Host 字段/焦点/IME/文本右键不变。
+- **About / TextPrompt / ConfirmPrompt / CloseTabsConfirm**：About/TextPrompt 内嵌使用 `modal_card` + 无徽标 19px 标题 + `modal_actions`；ConfirmPrompt/CloseTabsConfirm 属危险确认，保留 critical 徽标。原生窗使用 22px 标题 + 56px 形式页脚；About 版本区改为普通 muted 信息行（不再套圆角框）；CloseTabsConfirm 详情进 8px 圆角 `control_bg` 分组、checkbox 16px + accent 勾选；安全默认/Enter 不确认/焦点顺序不变。
+- **Auth 认证**：`auth_dialogs.rs` 五类弹窗统一页头/卡片/输入/30px 按钮/页脚；native 22px 标题+一句说明，内嵌 12px 浮卡 + 34px 徽标；保留密码掩码、Host Key 首次/变更、主密码 Set/Change/Remove/Reset、多方式挑战的文案与全部安全行为。
+- **MCP 授权**：500px 浮卡 + 34px 头像徽标 + 19px 标题 + `Target session` 32px 只读字段 + 权限/策略分组 + 30px Reject/Allow；默认焦点 Reject、Tab 仅两键、Esc/遮罩拒绝、不乐观关闭、2s 防重保持；状态栏 AI chip 改 22px 中性胶囊。
+- **Find**：原生 560 窗口用 22px 页头、32px 搜索框、28px 选项 chips、32px 结果行与 56px 页脚（Close 左 / Previous/Next/Search 右）；内嵌回退用浮卡 + 无徽标 19px 标题；搜索计数/across/键盘动作不变。
+- **Keyboard Shortcuts**：22px 页头、32px 搜索、32px 内凹 segmented 范围筛选、10px 圆角表格卡（Command/Scope/Keys/Status 列头，32px 行、selected 持久 1px 焦点槽不抖布局，快捷键列用 `Consolas`）、56px 页脚（录制/冲突/清除/重置确认全保留）。
+- **文案/本地化**：精简认证页头说明、Quick Connect 与列表提示；`Scope` 等新串已补中文表；复用既有 Host 动态文案与错误文本。
+
+### 29.3 验证与未验证
+
+- **验证**：`cargo fmt --all -- --check` exit 0；GPUI/wire/host/ui 定向 `clippy --all-targets --all-features -- -D warnings` exit 0；全 workspace `cargo test --offline --workspace --locked --target-dir target` exit 0（**2648 passed / 0 failed / 2 ignored**，56 个测试二进制）；`cargo build --offline -p yshell-gpui --bin gterm-ui` 通过。
+- **实机证据**：`crates/yshell-gpui/docs/chrome-ink-paper-*.png`（Windows 96 DPI，隔离配置，`PrintWindow` 裁切）：主窗浅/深色 + Quick Connect 浅/深色 + Find 深色 + Keyboard Shortcuts 深色 + About 深色 + Master Password 认证深色 + Sessions Manager 浅/深色 + Quick Commands 编辑器浅色（本轮深化后）。
+- **design-taste 复审（2026-12-31）**：按“先修最大问题”改三处：菜单版本号去胶囊；Quick Connect 协议三等分；页面/原生弹窗标题 20→22px、浮卡标题 18→19px。受影响的 `chrome-ink-paper-*.png` 与 `form-ink-paper-settings-general-{light,dark}.png` 已用最终构建重拍；保留意见见 [`gpui-design-language.md`](gpui-design-language.md) §24.4。
+- **未验证/边界**：MCP 授权弹窗、SFTP 五个深层对话框与 WindowClose 确认未在本次真实 Host 流程中逐一触发截图（由编译、结构/单元测试覆盖）；真实微软拼音/日文 IME 全量、DPI≠1、多屏、macOS/Linux 未验证；未知/动态 Host 错误文本仍按原文。
+
+### 29.4 后续深化：少容器、强排版、深层弹窗统一
+
+> 承接 §24.4 保留项，完整规则见 [`gpui-design-language.md`](gpui-design-language.md) §25。
+
+- **常规提示去徽标**：Find/About/TextPrompt 的内嵌回退改用 `header_text`；状态栏连接态去胶囊；About 版本区去圆角容器；Dock 空态去 34px 徽标；菜单版本号/网格/编码/快捷键键列使用 `Consolas`。
+- **Sessions Manager**：原生全幅增加 22px 页头 + 摘要、32px 搜索、10px 圆角列表卡与 56px `form_footer`；内嵌回退为 `modal_card` + 无徽标 19px 标题。删除确认原生/回退统一为 shared 页头/浮卡与 30px 按钮，默认 Cancel 与 Enter/Space 不确认保持。
+- **SFTP 深层对话框**：Properties/Chmod/本地新建与重命名/删除确认/冲突解决统一 22px 页头、28px 内边距、32px 控件、56px 页脚、30px 按钮与 tonal danger；窗口尺寸预算调整为 Properties 480×340、Chmod 480×330、Conflict 520×440、本地 prompt/删除 520×380。
+- **WindowClose 确认**：原生全幅 22px 页头 + 28px body + 56px footer；内嵌 `modal_card` + critical 徽标 19px 标题 + `modal_actions`；后果列表收入 8px 圆角 `control_bg` 分组，16px checkbox 与默认安全行为保持。
+- **编辑器**：Folder Editor、Logging、Theme Editor、Private Keys 子对话框、Quick Commands 编辑/分组/删除确认标题统一 22px；Quick Commands 卡片改用 `group`/`form_footer`/共享 30px 按钮，删除确认使用 tonal danger 并去掉重复分隔线。
+- **验证与边界**：见 §29.3 与 [`gpui-design-language.md`](gpui-design-language.md) §25.4；SFTP 深层对话框与 WindowClose 确认未逐一实机截图，由测试与共享组件覆盖。

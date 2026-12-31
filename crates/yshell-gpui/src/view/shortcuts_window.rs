@@ -8,6 +8,7 @@
 
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::shortcuts::{
     binding_spec, command_spec, BindingState, KeyChord, ResolvedBinding, ResolvedKeymap,
@@ -18,13 +19,19 @@ use super::text_edit::{self, Caret, Motion};
 use super::theme::Theme;
 use crate::terminal_input::quick_connect_prefer_text;
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, Role,
-    ScrollHandle, SharedString, Stateful, Window,
+    div, prelude::*, px, rgba, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton,
+    Role, ScrollHandle, SharedString, Stateful, Window,
 };
 
 /// Native window content size, also used by `tool_window.rs`.
 pub(crate) const SHORTCUTS_WINDOW_WIDTH: f32 = 880.0;
 pub(crate) const SHORTCUTS_WINDOW_HEIGHT: f32 = 600.0;
+
+/// Scope / Keys / Status column widths of the shortcuts table; the command
+/// column takes the remaining row width.
+const SHORTCUTS_SCOPE_COL_W: f32 = 190.0;
+const SHORTCUTS_KEYS_COL_W: f32 = 132.0;
+const SHORTCUTS_STATUS_COL_W: f32 = 104.0;
 
 /// Filter pills at the top of the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -949,6 +956,12 @@ impl ShellView {
 
     /// Render the full-bleed native tool-window content (native titlebar is the
     /// only titlebar). `None` while closed.
+    ///
+    /// Layout: shared 20 px page header → 32 px search field → recessed scope
+    /// filter track → table card (Command / Scope / Keys / Status) → shared
+    /// 56 px footer with the context message on the left and the 30 px actions
+    /// on the right. The selected row uses the accent-soft token and the focus
+    /// ring only while the list owns focus.
     pub(crate) fn shortcuts_dialog_overlay(
         &mut self,
         theme: &Theme,
@@ -970,45 +983,81 @@ impl ShellView {
         let reset_confirm = self.shortcuts_dialog.reset_confirm;
         let query_focused = focus == ShortcutsFocus::Search;
 
-        // --- Header: title + count ------------------------------------------
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(i18n::t("Keyboard Shortcuts")),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(format!(
-                        "{} / {}",
-                        visible.len(),
-                        keymap.bindings().len()
-                    ))),
-            );
+        // --- Page header: shared 20 px title; the visible / total count sits
+        // at the right end of the filter row below.
+        let header = settings_style::form_page_header(i18n::t("Keyboard Shortcuts"), "", theme);
 
-        // --- Filter pills ----------------------------------------------------
+        // --- Search field (32 px shared control surface) ----------------------
+        let placeholder = i18n::t("Search commands or keys");
+        let mut field = settings_style::form_control_surface(theme, query_focused)
+            .id("shortcuts-search")
+            .role(Role::TextInput)
+            .aria_label(i18n::t("Search commands or keys"))
+            .aria_placeholder(placeholder)
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.shortcuts_dialog.focus = ShortcutsFocus::Search;
+                    this.shortcuts_dialog.query_caret = Caret::end_of(&this.shortcuts_dialog.query);
+                    cx.notify();
+                }),
+            )
+            .child(icons::icon("search", icons::ICON_SM, theme.text_muted));
+        field = field.child(if query.is_empty() {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.5))
+                .text_color(theme.text_muted)
+                .child(placeholder)
+        } else if query_focused {
+            text_edit::line_with_caret(
+                &query,
+                caret,
+                13.5,
+                theme.text_primary,
+                theme.accent,
+                gpui::Rgba {
+                    a: 0.32,
+                    ..theme.accent
+                },
+            )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.5))
+                .text_color(theme.text_primary)
+                .child(SharedString::from(query.clone()))
+        });
+
+        // --- Scope filter: recessed segmented track ---------------------------
         let mut filters = div()
             .id("shortcuts-filter-row")
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
-            .w_full()
-            .flex_none();
+            .gap(px(2.0))
+            .flex_none()
+            .h(px(settings_style::FORM_CONTROL_H))
+            // 32 px track − 2 px hairline − 2 × 2 px padding = 26 px chips.
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.window_bg);
         for candidate in ShortcutsFilter::ALL {
             let active = candidate == filter;
             let filter_focused = focus == ShortcutsFocus::Filter && active;
+            let hover_bg = if active {
+                theme.surface_bg
+            } else {
+                theme.hover_bg
+            };
             filters = filters.child(
                 div()
                     .id(SharedString::from(format!(
@@ -1017,33 +1066,35 @@ impl ShellView {
                     )))
                     .role(Role::Button)
                     .aria_label(i18n::t(candidate.label()))
-                    .h(px(24.0))
-                    .px_2()
+                    .h(px(26.0))
+                    .px(px(10.0))
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
+                    .rounded(px(settings_style::FORM_RADIUS))
                     .border_1()
                     .border_color(if filter_focused {
                         theme.focus_ring
                     } else if active {
-                        theme.accent
-                    } else {
                         theme.border
+                    } else {
+                        rgba(0x00000000)
                     })
                     .bg(if active {
-                        theme.accent_soft
+                        theme.surface_bg
                     } else {
-                        theme.control_bg
+                        rgba(0x00000000)
                     })
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(if active {
                         theme.text_primary
                     } else {
                         theme.text_secondary
                     })
+                    .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme.control_hover_bg))
+                    .hover(move |style| style.bg(hover_bg).text_color(theme.text_primary))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, _window, cx| {
@@ -1058,83 +1109,93 @@ impl ShellView {
             );
         }
 
-        // --- Search field ----------------------------------------------------
-        let placeholder = i18n::t("Search commands or keys");
-        let field = div()
-            .id("shortcuts-search")
-            .role(Role::TextInput)
-            .aria_label(i18n::t("Search commands or keys"))
-            .aria_placeholder(placeholder)
+        // --- Toolbar: search field above the scope filter + result count ------
+        let toolbar = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb(px(12.0))
+            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .w_full()
+                    .flex_none()
+                    .child(filters)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(format!(
+                                "{} / {}",
+                                visible.len(),
+                                keymap.bindings().len()
+                            ))),
+                    ),
+            );
+
+        // --- Table card: fixed column header + scrollable shortcut rows -------
+        let table_header = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_3()
             .w_full()
-            .min_h(px(30.0))
-            .px_3()
-            .rounded_md()
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(if query_focused {
-                theme.focus_ring
-            } else {
-                theme.input_border
-            })
-            .cursor_text()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _window, cx| {
-                    cx.stop_propagation();
-                    this.shortcuts_dialog.focus = ShortcutsFocus::Search;
-                    this.shortcuts_dialog.query_caret = Caret::end_of(&this.shortcuts_dialog.query);
-                    cx.notify();
-                }),
+            .flex_none()
+            .h(px(32.0))
+            .px(px(14.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_muted)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(i18n::t("Command")),
             )
-            .child(icons::icon("search", icons::ICON_SM, theme.text_muted))
-            .child(if query.is_empty() {
+            .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_none()
+                    .w(px(SHORTCUTS_SCOPE_COL_W))
                     .truncate()
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child(placeholder)
-            } else if query_focused {
-                text_edit::line_with_caret(
-                    &query,
-                    caret,
-                    13.5,
-                    theme.text_primary,
-                    theme.accent,
-                    gpui::Rgba {
-                        a: 0.32,
-                        ..theme.accent
-                    },
-                )
-            } else {
+                    .child(i18n::t("Scope")),
+            )
+            .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_none()
+                    .w(px(SHORTCUTS_KEYS_COL_W))
                     .truncate()
-                    .text_sm()
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(query.clone()))
-            });
+                    .child(i18n::t("Keys")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(SHORTCUTS_STATUS_COL_W))
+                    .truncate()
+                    .child(i18n::t("Status")),
+            );
 
-        // --- List rows -------------------------------------------------------
         let list_scroll = self.shortcuts_dialog.scroll.clone();
         let mut list = div()
             .id("shortcuts-list")
             .flex()
             .flex_col()
+            .gap_0p5()
             .w_full()
             .flex_1()
             .min_h_0()
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface_bg)
+            .p(px(4.0))
             .overflow_y_scroll()
             .track_scroll(&list_scroll);
 
@@ -1144,11 +1205,37 @@ impl ShellView {
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_sm()
-                    .text_color(theme.text_muted)
-                    .child(i18n::t("No matching commands")),
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(34.0))
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.control_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon("search", icons::ICON_MD, theme.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(i18n::t("No matching commands")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(i18n::t("Search commands or keys")),
+                    ),
             );
         } else {
             for (row_index, binding_index) in visible.iter().enumerate() {
@@ -1169,6 +1256,13 @@ impl ShellView {
                 } else {
                     theme.text_muted
                 };
+                let chord_color = if recording_here {
+                    theme.accent
+                } else if binding.chord.is_some() {
+                    theme.text_secondary
+                } else {
+                    theme.text_muted
+                };
                 let aria = SharedString::from(format!("{label}, {scope_label}, {chord}, {status}"));
                 let row = div()
                     .id(SharedString::from(format!("shortcut-row-{binding_index}")))
@@ -1178,14 +1272,18 @@ impl ShellView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .h(px(30.0))
-                    .px_2()
-                    .rounded_sm()
-                    .when(is_selected, |el| el.bg(theme.accent_soft))
-                    .when(is_selected && list_focused, |el| {
-                        el.border_1().border_color(theme.focus_ring)
+                    .gap_3()
+                    .h(px(32.0))
+                    .flex_none()
+                    .px(px(10.0))
+                    .rounded(px(settings_style::FORM_RADIUS))
+                    .border_1()
+                    .border_color(if is_selected && list_focused {
+                        theme.focus_ring
+                    } else {
+                        rgba(0x00000000)
                     })
+                    .when(is_selected, |el| el.bg(theme.accent_soft))
                     .when(!is_selected, |el| {
                         el.hover(|style| style.bg(theme.hover_bg))
                     })
@@ -1205,29 +1303,27 @@ impl ShellView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(13.0))
                             .text_color(theme.text_primary)
                             .child(SharedString::from(label)),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .w(px(170.0))
+                            .w(px(SHORTCUTS_SCOPE_COL_W))
                             .truncate()
-                            .text_xs()
+                            .text_size(px(12.0))
                             .text_color(theme.text_secondary)
                             .child(SharedString::from(scope_label.to_owned())),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .w(px(140.0))
-                            .text_xs()
-                            .text_color(if binding.chord.is_some() {
-                                theme.text_secondary
-                            } else {
-                                theme.text_muted
-                            })
+                            .w(px(SHORTCUTS_KEYS_COL_W))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_family("Consolas")
+                            .text_color(chord_color)
                             .child(SharedString::from(if recording_here {
                                 format!("{}...", i18n::t("Press keys"))
                             } else {
@@ -1237,9 +1333,9 @@ impl ShellView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(104.0))
+                            .w(px(SHORTCUTS_STATUS_COL_W))
                             .truncate()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .text_color(status_color)
                             .child(SharedString::from(status)),
                     );
@@ -1247,7 +1343,31 @@ impl ShellView {
             }
         }
 
-        // --- Bottom action bar ----------------------------------------------
+        let table = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .rounded(px(settings_style::FORM_CARD_RADIUS))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_bg)
+            .overflow_hidden()
+            .child(table_header)
+            .child(list);
+
+        let list_section = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb(px(12.0))
+            .child(table);
+
+        // --- Footer: context message left, 30 px actions right ----------------
         let selected_recordable = selected_binding
             .as_ref()
             .is_some_and(|binding| binding.spec.recordable);
@@ -1259,17 +1379,29 @@ impl ShellView {
         });
         let any_overrides = self.shortcuts_dialog.has_overrides(&keymap);
 
-        // Left side: normal actions OR substate text/buttons.
-        let mut left_actions = div().flex().flex_row().items_center().gap_2();
-        let mut right_actions = div().flex().flex_row().items_center().gap_2();
+        let mut right_actions = div().flex().flex_row().items_center().gap_2().flex_none();
+        let mut footer_note = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(12.5))
+            .text_color(theme.text_muted);
 
         if recording_id.is_some() {
-            left_actions = left_actions.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_secondary)
-                    .child(i18n::t("Press a shortcut, Esc to cancel")),
-            );
+            footer_note = footer_note
+                .text_color(theme.text_primary)
+                .font_weight(FontWeight::MEDIUM)
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(theme.accent),
+                )
+                .child(i18n::t("Press a shortcut, Esc to cancel"));
         } else if let Some(conflict) = &pending_conflict {
             let target_label = binding_spec(&conflict.target_binding_id)
                 .and_then(|spec| command_spec(spec.command))
@@ -1289,26 +1421,16 @@ impl ShellView {
                 target_label,
                 conflict_labels.join(", ")
             );
-            left_actions = left_actions.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(theme.critical)
-                    .child(SharedString::from(msg)),
-            );
+            footer_note = footer_note
+                .items_start()
+                .text_color(theme.critical)
+                .child(div().flex_none().mt(px(1.0)).child(icons::icon(
+                    "warning",
+                    icons::ICON_SM,
+                    theme.critical,
+                )))
+                .child(div().flex_1().min_w_0().child(SharedString::from(msg)));
             right_actions = right_actions
-                .child(shortcuts_button(
-                    "shortcuts-conflict-replace",
-                    "Replace",
-                    true,
-                    true,
-                    false,
-                    theme,
-                    cx,
-                    |this, window, cx| this.shortcuts_confirm_replace(window, cx),
-                ))
                 .child(shortcuts_button(
                     "shortcuts-conflict-cancel",
                     "Cancel",
@@ -1321,28 +1443,23 @@ impl ShellView {
                         this.shortcuts_dialog.pending_conflict = None;
                         cx.notify();
                     },
-                ));
-        } else if reset_confirm {
-            left_actions = left_actions.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.text_secondary)
-                    .child(i18n::t("Reset all shortcuts to defaults?")),
-            );
-            right_actions = right_actions
+                ))
                 .child(shortcuts_button(
-                    "shortcuts-reset-confirm",
-                    "Reset All",
+                    "shortcuts-conflict-replace",
+                    "Replace",
                     true,
                     true,
                     false,
                     theme,
                     cx,
-                    |this, window, cx| {
-                        this.shortcuts_dialog.reset_confirm = false;
-                        this.shortcuts_dispatch_reset_all(window, cx);
-                    },
-                ))
+                    |this, window, cx| this.shortcuts_confirm_replace(window, cx),
+                ));
+        } else if reset_confirm {
+            footer_note = footer_note
+                .text_color(theme.text_primary)
+                .font_weight(FontWeight::MEDIUM)
+                .child(i18n::t("Reset all shortcuts to defaults?"));
+            right_actions = right_actions
                 .child(shortcuts_button(
                     "shortcuts-reset-cancel",
                     "Cancel",
@@ -1355,18 +1472,59 @@ impl ShellView {
                         this.shortcuts_dialog.reset_confirm = false;
                         cx.notify();
                     },
-                ));
-        } else {
-            left_actions = left_actions
+                ))
                 .child(shortcuts_button(
-                    "shortcuts-record",
-                    "Record",
+                    "shortcuts-reset-confirm",
+                    "Reset All",
                     true,
-                    selected_recordable,
-                    focus == ShortcutsFocus::Record,
+                    true,
+                    false,
                     theme,
                     cx,
-                    |this, _window, cx| this.shortcuts_start_recording(cx),
+                    |this, window, cx| {
+                        this.shortcuts_dialog.reset_confirm = false;
+                        this.shortcuts_dispatch_reset_all(window, cx);
+                    },
+                ));
+        } else {
+            if let Some(binding) = &selected_binding {
+                let chord = chord_text(binding);
+                footer_note = footer_note.child(SharedString::from(format!(
+                    "{} · {chord}",
+                    command_label(binding)
+                )));
+            }
+            right_actions = right_actions
+                .child(shortcuts_button(
+                    "shortcuts-reset-all",
+                    "Reset All",
+                    false,
+                    any_overrides,
+                    focus == ShortcutsFocus::ResetAll,
+                    theme,
+                    cx,
+                    |this, _window, cx| {
+                        this.shortcuts_dialog.reset_confirm = true;
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mx(px(2.0))
+                        .bg(theme.border),
+                )
+                .child(shortcuts_button(
+                    "shortcuts-restore",
+                    "Restore Default",
+                    false,
+                    can_restore,
+                    focus == ShortcutsFocus::Restore,
+                    theme,
+                    cx,
+                    |this, window, cx| this.shortcuts_restore_selected(window, cx),
                 ))
                 .child(shortcuts_button(
                     "shortcuts-clear",
@@ -1379,57 +1537,20 @@ impl ShellView {
                     |this, window, cx| this.shortcuts_clear_selected(window, cx),
                 ))
                 .child(shortcuts_button(
-                    "shortcuts-restore",
-                    "Restore Default",
-                    false,
-                    can_restore,
-                    focus == ShortcutsFocus::Restore,
+                    "shortcuts-record",
+                    "Record",
+                    true,
+                    selected_recordable,
+                    focus == ShortcutsFocus::Record,
                     theme,
                     cx,
-                    |this, window, cx| this.shortcuts_restore_selected(window, cx),
+                    |this, _window, cx| this.shortcuts_start_recording(cx),
                 ));
-            right_actions = right_actions.child(shortcuts_button(
-                "shortcuts-reset-all",
-                "Reset All",
-                false,
-                any_overrides,
-                focus == ShortcutsFocus::ResetAll,
-                theme,
-                cx,
-                |this, _window, cx| {
-                    this.shortcuts_dialog.reset_confirm = true;
-                    cx.notify();
-                },
-            ));
         }
 
-        let footer_note = div().text_xs().text_color(theme.text_muted).child(
-            if let Some(binding) = &selected_binding {
-                let chord = chord_text(binding);
-                SharedString::from(format!("{} · {chord}", command_label(binding)))
-            } else {
-                SharedString::from("")
-            },
-        );
-
-        let status_bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
-            .flex_none()
+        let footer = settings_style::form_footer(theme)
             .child(footer_note)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(left_actions)
-                    .child(right_actions),
-            );
+            .child(right_actions);
 
         Some(
             div()
@@ -1438,13 +1559,10 @@ impl ShellView {
                 .bg(theme.window_bg)
                 .flex()
                 .flex_col()
-                .gap_2()
-                .p(px(16.0))
                 .child(header)
-                .child(filters)
-                .child(field)
-                .child(list)
-                .child(status_bar)
+                .child(toolbar)
+                .child(list_section)
+                .child(footer)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|_this, _ev, _window, cx| {
@@ -1455,6 +1573,10 @@ impl ShellView {
     }
 }
 
+/// Shared 30 px Ink & Paper action button for the shortcuts footer (primary
+/// accent fill for Record / Replace / confirmed Reset All, neutral secondary
+/// otherwise). Disabled buttons keep the disabled tier, show a not-allowed
+/// cursor and have no click handler, so no Host call can fire.
 #[allow(clippy::too_many_arguments)]
 fn shortcuts_button(
     id: &'static str,
@@ -1466,51 +1588,21 @@ fn shortcuts_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(i18n::t(label))
-        .aria_disabled(!enabled)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(i18n::t(label));
-    let base = if focused {
-        base.border_1().border_color(theme.focus_ring)
-    } else {
-        base
-    };
-    if !enabled {
-        return base
-            .opacity(0.5)
-            .text_color(theme.text_disabled)
-            .cursor_not_allowed();
-    }
-    let button = if primary {
-        base.bg(theme.accent)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover))
-    } else {
-        base.bg(theme.control_bg)
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            })
-    };
-    button.cursor_pointer().on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, _ev, window, cx| {
-            cx.stop_propagation();
-            on_click(this, window, cx);
-        }),
+    let text = SharedString::from(i18n::t(label));
+    settings_style::form_button(
+        SharedString::from(id),
+        text.clone(),
+        text,
+        if primary {
+            settings_style::FormButtonTone::Primary
+        } else {
+            settings_style::FormButtonTone::Secondary
+        },
+        focused,
+        enabled,
+        theme,
+        cx,
+        on_click,
     )
 }
 

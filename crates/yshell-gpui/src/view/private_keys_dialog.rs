@@ -139,6 +139,7 @@ use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -187,6 +188,8 @@ fn private_keys_tr(en: &'static str) -> &'static str {
         "Close Private Keys" => "关闭私钥管理",
         "Private key list" => "私钥清单",
         "Details" => "详情",
+        "Private key" => "私钥",
+        "Destination" => "目标位置",
         "Public key" => "公钥",
         "Test result" => "测试结果",
         "Passphrase management" => "口令管理",
@@ -265,6 +268,21 @@ fn private_keys_tr(en: &'static str) -> &'static str {
         }
         "Passphrase for the selected key" => "所选私钥的口令",
         "Passphrase for the imported key" => "导入私钥的口令",
+        // Concise form helpers (Ink & Paper sub-dialog copy).
+        "Create a new SSH key." => "创建新的 SSH 密钥。",
+        "Exports only the public key; the private key stays on the Host." => {
+            "仅导出公钥，私钥不会离开宿主。"
+        }
+        "Append the public key to a live SSH session." => {
+            "将公钥追加到活动的 SSH 会话。"
+        }
+        "Copy the public key for your servers." => "复制公钥以部署到服务器。",
+        "Pasted text stays masked." => "粘贴的文本以掩码显示。",
+        "No algorithms available." => "没有可用算法。",
+        "Remember stores the passphrase for this key." => "记住后保存此密钥的口令。",
+        "This cannot be undone. Saved sessions keep their settings." => {
+            "此操作无法撤销；已保存会话仍保留配置。"
+        }
         // Empty states / hints / badges.
         "No private keys saved yet" => "还没有私钥",
         "Select a key to view details" => "尚未选择私钥",
@@ -666,6 +684,16 @@ fn pk_literal(zh: &'static str, en: &'static str) -> &'static str {
         en
     } else {
         zh
+    }
+}
+
+/// Header context for the rename prompt: the current label, verbatim from the
+/// selected Host row (the input itself starts empty).
+fn pk_current_label_text(label: &str) -> String {
+    if i18n::is_english() {
+        format!("Current label: {label}")
+    } else {
+        format!("当前标签：{label}")
     }
 }
 
@@ -3947,79 +3975,23 @@ fn pk_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let mut button = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        // E4: real AccessKit disabled state while the action is gated.
-        .aria_disabled(!enabled)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .border_1()
-        .text_xs();
-    button = match kind {
-        PrivateKeysButtonKind::Primary => button
-            .bg(theme.accent)
-            .text_color(theme.accent_text)
-            .font_weight(FontWeight::SEMIBOLD)
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.accent
-            }),
-        PrivateKeysButtonKind::Secondary => button
-            .bg(if focused && enabled {
-                theme.accent_soft
-            } else {
-                theme.control_bg
-            })
-            .text_color(if focused && enabled {
-                theme.text_primary
-            } else {
-                theme.text_secondary
-            })
-            .border_color(if focused && enabled {
-                theme.focus_ring
-            } else {
-                theme.border
-            }),
-        PrivateKeysButtonKind::Critical => button
-            .bg(theme.critical)
-            .text_color(theme.accent_text)
-            .font_weight(FontWeight::SEMIBOLD)
-            .border_color(if focused && enabled {
-                theme.focus_ring
-            } else {
-                theme.critical
-            }),
+    let tone = match kind {
+        PrivateKeysButtonKind::Primary => settings_style::FormButtonTone::Primary,
+        PrivateKeysButtonKind::Secondary => settings_style::FormButtonTone::Secondary,
+        PrivateKeysButtonKind::Critical => settings_style::FormButtonTone::Danger,
     };
-    if enabled {
-        button = button
-            .cursor_pointer()
-            .hover(move |style| match kind {
-                PrivateKeysButtonKind::Primary => style.bg(theme.accent_hover),
-                PrivateKeysButtonKind::Secondary => style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary),
-                PrivateKeysButtonKind::Critical => style.opacity(0.9),
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        button = button.opacity(0.5).cursor_not_allowed();
-    }
-    // E4: delayed hover hint mirrors the localized accessible label.
-    accessibility::with_tooltip(button.child(label.clone()), label, theme)
+    let button = settings_style::form_button(
+        SharedString::from(id),
+        label.clone(),
+        label.clone(),
+        tone,
+        focused,
+        enabled,
+        theme,
+        cx,
+        on_click,
+    );
+    accessibility::with_tooltip(button, label, theme)
 }
 
 /// Square 28 px icon-only toolbar button with the same v2 styling, disabled
@@ -4176,15 +4148,16 @@ fn pk_chip(
         .role(Role::ListItem)
         .aria_label(label.clone())
         .aria_selected(selected)
-        .h(px(26.0))
+        .h(px(settings_style::FORM_CONTROL_H))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .px_3()
-        .rounded_md()
+        .px(px(10.0))
+        .rounded(px(settings_style::FORM_RADIUS))
         .border_1()
-        .text_xs()
+        .text_size(px(13.0))
+        .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
         .bg(if selected {
             theme.accent_soft
         } else if focused {
@@ -4342,12 +4315,29 @@ fn pk_hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .child(text.into())
 }
 
+/// Non-layout row focus frame: the 1 px `focus_ring` overlays the shared row
+/// so focusing never shifts its padding or width.
+fn pk_focus_frame(focused: bool, theme: &Theme, content: impl IntoElement) -> Div {
+    div().relative().w_full().flex_none().child(content).child(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(settings_style::FORM_RADIUS))
+            .border_1()
+            .border_color(if focused {
+                theme.focus_ring
+            } else {
+                theme.focus_ring.alpha(0.0)
+            }),
+    )
+}
+
 fn pk_section_title(text: &'static str, theme: &Theme) -> Div {
     div()
         .flex_none()
-        .text_xs()
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.text_primary)
+        .text_color(theme.text_secondary)
         .child(text)
 }
 
@@ -4439,6 +4429,53 @@ fn pk_kv_row_with_mono(label: &'static str, value: &str, mono: bool, theme: &The
                 .when(mono, |el| el.font_family("Consolas"))
                 .child(SharedString::from(value.to_owned())),
         )
+}
+
+/// Read-only Info row in an Ink & Paper form card: 13 px label left, right
+/// aligned 13 px `text_secondary` value, no border or hover.
+fn pk_form_info_row(label: &'static str, value: &str, mono: bool, theme: &Theme) -> Div {
+    let value_el = div()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(13.0))
+                .text_color(theme.text_secondary)
+                .when(mono, |el| el.font_family("Consolas"))
+                .child(SharedString::from(value.to_owned())),
+        );
+    settings_style::input_row(label, "", false, value_el, false, theme)
+}
+
+/// Full-width read-only key/command block inside a form card: plain surface
+/// (no nested card) with 16 px row padding and optional muted placeholder.
+fn pk_form_key_text(text: &str, placeholder: &'static str, theme: &Theme) -> Div {
+    if text.trim().is_empty() {
+        div()
+            .w_full()
+            .flex_none()
+            .px(px(16.0))
+            .py_2p5()
+            .text_size(px(13.0))
+            .text_color(theme.text_muted)
+            .child(placeholder)
+    } else {
+        div()
+            .w_full()
+            .flex_none()
+            .px(px(16.0))
+            .py_2p5()
+            .font_family("Consolas")
+            .text_size(px(12.0))
+            .text_color(theme.text_primary)
+            .whitespace_normal()
+            .child(SharedString::from(text.to_owned()))
+    }
 }
 
 fn pk_scrim(
@@ -6407,16 +6444,12 @@ impl ShellView {
             .gap_1()
             .flex_1()
             .min_w_0()
-            .h(px(32.0))
-            .px_3()
-            .rounded_md()
+            .h(px(settings_style::FORM_CONTROL_H))
+            .px(px(10.0))
+            .rounded(px(settings_style::FORM_RADIUS))
             .bg(theme.input_bg)
             .border_1()
-            .border_color(if focused {
-                theme.focus_ring
-            } else {
-                theme.border
-            })
+            .border_color(theme.input_border)
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -6456,7 +6489,7 @@ impl ShellView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_muted)
                     .child(placeholder),
             );
@@ -6468,7 +6501,7 @@ impl ShellView {
                 text_edit::line_with_caret(
                     &display,
                     caret,
-                    14.0,
+                    13.0,
                     theme.text_primary,
                     theme.accent,
                     theme.accent.opacity(0.32),
@@ -6482,27 +6515,16 @@ impl ShellView {
                     .min_w_0()
                     .truncate()
                     .font_family("Consolas")
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_primary)
                     .child(SharedString::from(display)),
             );
         }
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .w(px(104.0))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(label),
-            )
-            .child(input)
+        pk_focus_frame(
+            focused,
+            theme,
+            settings_style::input_row(label, "", false, input, false, theme),
+        )
     }
 
     fn private_keys_dialog_shell(
@@ -6522,43 +6544,7 @@ impl ShellView {
     ) -> Stateful<Div> {
         let pending = self.private_keys.pending.is_some();
         let close = pk_close_button(close_id, close_aria, !pending, theme, cx, on_close.clone());
-        // Native tool window: a compact sub-layer title row (title + Back)
-        // instead of a second window titlebar. The OS titlebar stays the only
-        // window chrome.
-        let back = pk_button(
-            close_id,
-            SharedString::from(private_keys_tr("Back")),
-            PrivateKeysButtonKind::Secondary,
-            !pending,
-            false,
-            theme,
-            cx,
-            on_close,
-        );
-        let compact_header = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .w_full()
-            .px_5()
-            .pt_3()
-            .pb_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(title),
-            )
-            .child(back);
+        let header = settings_style::form_page_header(title, "", theme);
         pk_card_mouse(
             div()
                 .id(id)
@@ -6600,12 +6586,12 @@ impl ShellView {
                             .justify_between()
                             .gap_3()
                             .w_full()
-                            .px_5()
-                            .pt_4()
-                            .pb_2()
+                            .px(px(settings_style::FORM_PAGE_PAD_X))
+                            .pt(px(24.0))
+                            .pb_4()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(px(22.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .child(title),
@@ -6613,7 +6599,7 @@ impl ShellView {
                             .child(close),
                     )
                 })
-                .when(self.tool_kind.is_some(), |el| el.child(compact_header))
+                .when(self.tool_kind.is_some(), |el| el.child(header))
                 .child(
                     div()
                         .id("private-keys-dialog-body")
@@ -6633,19 +6619,10 @@ impl ShellView {
 
     fn private_keys_dialog_buttons(
         &self,
-        _theme: &Theme,
+        theme: &Theme,
         children: impl IntoIterator<Item = Stateful<Div>>,
     ) -> Stateful<Div> {
-        let mut row = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .w_full()
-            .px_5()
-            .py_3();
+        let mut row = settings_style::form_footer(theme).justify_end();
         for child in children {
             row = row.child(child);
         }
@@ -6716,18 +6693,17 @@ impl ShellView {
             theme,
             cx,
         );
-        let mut body = div().flex().flex_col().gap_2().w_full().px_5().pb_4();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_6();
         if !current.is_empty() {
-            body = body.child(pk_hint(
-                if i18n::is_english() {
-                    format!("Current label: {current} (not renamed until the Host confirms)")
-                } else {
-                    format!("当前标签：{current}（宿主确认前不会改名）")
-                },
-                theme,
-            ));
+            body = body.child(pk_hint(pk_current_label_text(&current), theme));
         }
-        body = body.child(input);
+        body = body.child(settings_style::group(theme).child(input));
         if let Some(error) = self.private_keys_error_block("", theme) {
             body = body.child(error);
         }
@@ -6789,16 +6765,11 @@ impl ShellView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .w_full()
-            .px_5()
-            .pb_4()
-            .child(pk_hint(
-                private_keys_tr(
-                    "Choose the algorithm, then confirm the passphrase. The Host generates and stores the key.",
-                ),
-                theme,
-            ));
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_6()
+            .child(pk_hint(private_keys_tr("Create a new SSH key."), theme));
         let selected = view.normalized_algorithm_index().unwrap_or(-1);
         let mut chips = div()
             .flex()
@@ -6821,33 +6792,18 @@ impl ShellView {
             ));
         }
         if view.keys_generate_algorithm_options.is_empty() {
-            chips = chips.child(pk_hint(
-                pk_literal(
-                    "（宿主未提供算法选项）",
-                    "(The Host did not report any algorithm options.)",
-                ),
-                theme,
-            ));
+            chips = chips.child(pk_hint(private_keys_tr("No algorithms available."), theme));
         }
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .w_full()
-                .flex_none()
-                .child(
-                    div()
-                        .w(px(104.0))
-                        .flex_none()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(private_keys_tr("Algorithm")),
-                )
-                .child(chips),
-        );
-        body = body
+        let mut form = settings_style::group(theme).child(settings_style::input_row(
+            private_keys_tr("Algorithm"),
+            "",
+            false,
+            chips,
+            false,
+            theme,
+        ));
+        form = form
+            .child(settings_style::divider(theme))
             .child(self.private_keys_field(
                 "private-keys-generate-label",
                 private_keys_tr("Label"),
@@ -6858,6 +6814,7 @@ impl ShellView {
                 theme,
                 cx,
             ))
+            .child(settings_style::divider(theme))
             .child(self.private_keys_field(
                 "private-keys-generate-comment",
                 private_keys_tr("Comment"),
@@ -6868,6 +6825,7 @@ impl ShellView {
                 theme,
                 cx,
             ))
+            .child(settings_style::divider(theme))
             .child(self.private_keys_field(
                 "private-keys-generate-passphrase",
                 private_keys_tr("Passphrase"),
@@ -6878,6 +6836,7 @@ impl ShellView {
                 theme,
                 cx,
             ))
+            .child(settings_style::divider(theme))
             .child(self.private_keys_field(
                 "private-keys-generate-confirm",
                 private_keys_tr("Confirm passphrase"),
@@ -6888,6 +6847,7 @@ impl ShellView {
                 theme,
                 cx,
             ));
+        body = body.child(form);
         if let Some(error) = self.private_keys_error_block(&view.keys_generate_error_text, theme) {
             body = body.child(error);
         }
@@ -6947,33 +6907,51 @@ impl ShellView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .w_full()
-            .px_5()
-            .pb_4()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_6()
             .child(pk_hint(
-                private_keys_tr(
-                    "The key was generated and stored by the Host. Keep the public key for your servers.",
-                ),
+                private_keys_tr("Copy the public key for your servers."),
                 theme,
             ));
+        let mut info = settings_style::group(theme);
+        let mut has_info = false;
         if !label.is_empty() {
-            body = body.child(pk_kv_row(private_keys_tr("Label"), &label, theme));
+            info = info.child(pk_form_info_row(
+                private_keys_tr("Label"),
+                &label,
+                false,
+                theme,
+            ));
+            has_info = true;
         }
         if !fingerprint.is_empty() {
-            body = body.child(pk_kv_row(
+            if has_info {
+                info = info.child(settings_style::divider(theme));
+            }
+            info = info.child(pk_form_info_row(
                 private_keys_tr("Fingerprint"),
                 &fingerprint,
+                true,
                 theme,
             ));
+            has_info = true;
         }
-        body = body
-            .child(pk_section_title(private_keys_tr("Public key"), theme))
-            .child(pk_key_block(
-                &view.keys_generate_public_key_text,
-                private_keys_tr("No public key."),
-                theme,
-            ));
+        if has_info {
+            body = body.child(info);
+        }
+        let key_card = settings_style::group(theme).child(pk_form_key_text(
+            &view.keys_generate_public_key_text,
+            private_keys_tr("No public key."),
+            theme,
+        ));
+        body = body.child(settings_style::form_section(
+            private_keys_tr("Public key"),
+            "",
+            key_card,
+            theme,
+        ));
         if let Some(error) = self.private_keys_error_block("", theme) {
             body = body.child(error);
         }
@@ -7034,10 +7012,10 @@ impl ShellView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .w_full()
-            .px_5()
-            .pb_4()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_6()
             .child(pk_hint(
                 private_keys_tr("Import an OpenSSH private key from a file path or pasted text."),
                 theme,
@@ -7082,29 +7060,50 @@ impl ShellView {
                 )
             },
             theme,
-        ));
-        body = body.child(tabs);
-        body = body.child(self.private_keys_field(
-            "private-keys-import-label",
-            private_keys_tr("Label"),
-            &self.private_keys.import_label.draft,
-            private_keys_tr("Label, for example work-key"),
-            false,
-            PrivateKeysFocus::ImportLabel,
-            theme,
-            cx,
-        ));
-        body = body.child(self.private_keys_field(
-            "private-keys-import-passphrase",
-            private_keys_tr("Passphrase"),
-            self.private_keys.import_passphrase.as_str(),
-            private_keys_tr("Passphrase for the imported key"),
-            true,
-            PrivateKeysFocus::ImportPassphrase,
-            theme,
-            cx,
-        ));
-        body = body
+        )
+        .flex_1()
+        .min_w_0());
+        let mut form = settings_style::group(theme).child(
+            div()
+                .flex()
+                .flex_none()
+                .w_full()
+                .px(px(16.0))
+                .py_2p5()
+                .child(tabs),
+        );
+        form = form
+            .child(settings_style::divider(theme))
+            .child(self.private_keys_field(
+                "private-keys-import-label",
+                private_keys_tr("Label"),
+                &self.private_keys.import_label.draft,
+                private_keys_tr("Label, for example work-key"),
+                false,
+                PrivateKeysFocus::ImportLabel,
+                theme,
+                cx,
+            ));
+        form = form
+            .child(settings_style::divider(theme))
+            .child(self.private_keys_field(
+                "private-keys-import-passphrase",
+                private_keys_tr("Passphrase"),
+                self.private_keys.import_passphrase.as_str(),
+                private_keys_tr("Passphrase for the imported key"),
+                true,
+                PrivateKeysFocus::ImportPassphrase,
+                theme,
+                cx,
+            ));
+        let remember_block = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .flex_none()
+            .px(px(16.0))
+            .py_2p5()
             .child(
                 div()
                     .flex()
@@ -7131,25 +7130,42 @@ impl ShellView {
                         },
                     ))
                     .child(pk_badge_dyn(
-                        private_keys_tr(
-                            if view.private_keys_remember_import_passphrase {
-                                "Remember passphrase checked"
-                            } else {
-                                "Remember passphrase unchecked"
-                            },
-                        ),
+                        private_keys_tr(if view.private_keys_remember_import_passphrase {
+                            "Remember passphrase checked"
+                        } else {
+                            "Remember passphrase unchecked"
+                        }),
                         view.private_keys_remember_import_passphrase,
                         theme,
                     )),
             )
             .child(pk_hint(
-                private_keys_tr(
-                    "Click, Enter or Space toggles the Host-projected remember flag; nothing is patched locally.",
-                ),
+                private_keys_tr("Remember stores the passphrase for this key."),
                 theme,
             ));
+        form = form
+            .child(settings_style::divider(theme))
+            .child(remember_block);
         if tab == 0 {
-            body = body
+            let path_hint = if view.private_keys_import_enabled {
+                pk_hint(
+                    pk_literal(
+                        "导入按钮已启用（宿主报告路径非空）。",
+                        "Import is enabled because the Host reports a non-empty path.",
+                    ),
+                    theme,
+                )
+            } else {
+                pk_hint(
+                    pk_literal(
+                        "请输入私钥文件路径；宿主报告路径为空时不会导入。",
+                        "Enter a private key file path; nothing is imported while the Host reports an empty path.",
+                    ),
+                    theme,
+                )
+            };
+            form = form
+                .child(settings_style::divider(theme))
                 .child(self.private_keys_field(
                     "private-keys-import-path",
                     private_keys_tr("Path"),
@@ -7160,23 +7176,16 @@ impl ShellView {
                     theme,
                     cx,
                 ))
-        .child(if view.private_keys_import_enabled {
-            pk_hint(
-                pk_literal(
-                    "导入按钮已启用（宿主报告路径非空）。",
-                    "Import is enabled because the Host reports a non-empty path.",
-                ),
-                theme,
-            )
-        } else {
-            pk_hint(
-                pk_literal(
-                    "请输入私钥文件路径；宿主报告路径为空时不会导入。",
-                    "Enter a private key file path; nothing is imported while the Host reports an empty path.",
-                ),
-                theme,
-            )
-        });
+                .child(settings_style::divider(theme))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .px(px(16.0))
+                        .pb_2p5()
+                        .child(path_hint),
+                );
         } else {
             let masked = self.private_keys.import_paste.masked_multiline_preview();
             let focused = focus == PrivateKeysFocus::ImportPasteText;
@@ -7194,13 +7203,13 @@ impl ShellView {
                 .min_w_0()
                 .min_h(px(132.0))
                 .p_2()
-                .rounded_md()
+                .rounded(px(settings_style::FORM_RADIUS))
                 .bg(theme.input_bg)
                 .border_1()
                 .border_color(if focused {
                     theme.focus_ring
                 } else {
-                    theme.border
+                    theme.input_border
                 })
                 .cursor_text()
                 .on_mouse_down(
@@ -7230,7 +7239,7 @@ impl ShellView {
                 );
             if masked.is_empty() {
                 let placeholder = div()
-                    .text_xs()
+                    .text_size(px(13.0))
                     .text_color(theme.text_muted)
                     .whitespace_normal()
                     .child(private_keys_tr(
@@ -7263,26 +7272,26 @@ impl ShellView {
                     .font_family("Consolas"),
                 );
             }
-            body = body.child(
+            form = form.child(settings_style::divider(theme)).child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_3()
+                    .flex_col()
+                    .gap_1()
                     .w_full()
                     .flex_none()
+                    .px(px(16.0))
+                    .py_2p5()
                     .child(
                         div()
-                            .w(px(104.0))
-                            .flex_none()
-                            .pt_1()
-                            .text_xs()
-                            .text_color(theme.text_muted)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
                             .child(private_keys_tr("Private key text")),
                     )
                     .child(area),
             );
         }
+        body = body.child(form);
         if let Some(error) = self.private_keys_error_block(&view.keys_import_error_text, theme) {
             body = body.child(error);
         }
@@ -7341,50 +7350,56 @@ impl ShellView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .w_full()
-            .px_5()
-            .pb_4()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_6()
             .child(pk_hint(
-                private_keys_tr(
-                    "The public key of the selected managed key is exported; the private key never leaves the Host.",
-                ),
+                private_keys_tr("Exports only the public key; the private key stays on the Host."),
                 theme,
             ))
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap_2()
                     .w_full()
                     .flex_none()
-                    .child(pk_section_title(private_keys_tr("Public key"), theme))
-                    .child(pk_button(
-                        "private-keys-export-copy",
-                        SharedString::from(if self.private_keys.copy_feedback {
-                            private_keys_tr("Copied public key")
-                        } else {
-                            private_keys_tr("Copy")
-                        }),
-                        PrivateKeysButtonKind::Secondary,
-                        copy_enabled,
-                        false,
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .w_full()
+                            .flex_none()
+                            .child(pk_section_title(private_keys_tr("Public key"), theme))
+                            .child(pk_button(
+                                "private-keys-export-copy",
+                                SharedString::from(if self.private_keys.copy_feedback {
+                                    private_keys_tr("Copied public key")
+                                } else {
+                                    private_keys_tr("Copy")
+                                }),
+                                PrivateKeysButtonKind::Secondary,
+                                copy_enabled,
+                                false,
+                                theme,
+                                cx,
+                                |this, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.private_keys_copy_export_public_key(cx);
+                                },
+                            )),
+                    )
+                    .child(settings_style::group(theme).child(pk_form_key_text(
+                        &view.keys_export_public_key_text,
+                        private_keys_tr("No public key."),
                         theme,
-                        cx,
-                        |this, _window, cx| {
-                            cx.stop_propagation();
-                            this.private_keys_copy_export_public_key(cx);
-                        },
-                    )),
+                    ))),
             )
-            .child(pk_key_block(
-                &view.keys_export_public_key_text,
-                private_keys_tr("No public key."),
-                theme,
-            ))
-            .child(self.private_keys_field(
+            .child(settings_style::group(theme).child(self.private_keys_field(
                 "private-keys-export-path",
                 private_keys_tr("Path"),
                 &self.private_keys.export_path.draft,
@@ -7393,7 +7408,7 @@ impl ShellView {
                 PrivateKeysFocus::ExportPath,
                 theme,
                 cx,
-            ));
+            )));
         if let Some(error) = self.private_keys_error_block(&view.keys_export_error_text, theme) {
             body = body.child(error);
         }
@@ -7451,29 +7466,36 @@ impl ShellView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .w_full()
-            .px_5()
-            .pb_4()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_6()
             .child(pk_hint(
-                private_keys_tr(
-                    "Select a live SSH session as the deploy target. The Host connects and appends the key idempotently; this dialog never fakes a deployed state.",
-                ),
+                private_keys_tr("Append the public key to a live SSH session."),
                 theme,
             ));
+        let mut form = settings_style::group(theme);
+        let mut has_info = false;
         if !view.keys_deploy_key_label_text.is_empty() {
-            body = body.child(pk_kv_row(
+            form = form.child(pk_form_info_row(
                 private_keys_tr("Key label"),
                 &view.keys_deploy_key_label_text,
+                false,
                 theme,
             ));
+            has_info = true;
         }
         if !view.private_keys_deploy_summary_text.trim().is_empty() {
-            body = body.child(pk_kv_row(
+            if has_info {
+                form = form.child(settings_style::divider(theme));
+            }
+            form = form.child(pk_form_info_row(
                 private_keys_tr("Deploy summary"),
                 &private_keys_deploy_summary_display(&view.private_keys_deploy_summary_text),
+                false,
                 theme,
             ));
+            has_info = true;
         }
         let selected_target = view.normalized_deploy_target_index();
         let mut chips = div()
@@ -7505,40 +7527,31 @@ impl ShellView {
                 theme,
             ));
         }
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap_3()
-                .w_full()
-                .flex_none()
-                .child(
-                    div()
-                        .w(px(104.0))
-                        .flex_none()
-                        .pt_1()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(private_keys_tr("Deploy target")),
-                )
-                .child(chips),
-        );
-        if !view.private_keys_deploy_command_text.trim().is_empty() {
-            body = body
-                .child(pk_section_title(private_keys_tr("Deploy command"), theme))
-                .child(pk_key_block(
-                    &view.private_keys_deploy_command_text,
-                    "",
-                    theme,
-                ));
+        if has_info {
+            form = form.child(settings_style::divider(theme));
         }
-        body = body.child(pk_hint(
-            private_keys_tr(
-                "The Host executes the idempotent authorized_keys append on the selected session and reports the result in the status line.",
-            ),
+        form = form.child(settings_style::input_row(
+            private_keys_tr("Deploy target"),
+            "",
+            false,
+            chips,
+            false,
             theme,
         ));
+        body = body.child(form);
+        if !view.private_keys_deploy_command_text.trim().is_empty() {
+            let command_card = settings_style::group(theme).child(pk_form_key_text(
+                &view.private_keys_deploy_command_text,
+                "",
+                theme,
+            ));
+            body = body.child(settings_style::form_section(
+                private_keys_tr("Deploy command"),
+                "",
+                command_card,
+                theme,
+            ));
+        }
         if let Some(error) = self.private_keys_error_block(&view.keys_deploy_error_text, theme) {
             body = body.child(error);
         }
@@ -7600,15 +7613,13 @@ impl ShellView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap_2()
+            .gap_3()
             .w_full()
-            .px_5()
-            .pb_4()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pb_6()
             .overflow_y_scroll()
             .child(pk_hint(
-                private_keys_tr(
-                    "Removing a managed key cannot be undone. Referencing saved sessions keep their configuration.",
-                ),
+                private_keys_tr("This cannot be undone. Saved sessions keep their settings."),
                 theme,
             ));
         if !view.private_keys_remove_warning_text.trim().is_empty() {
@@ -7617,12 +7628,6 @@ impl ShellView {
                 theme,
             ));
         }
-        body = body.child(pk_hint(
-            private_keys_tr(
-                "Move focus to the red Remove button? Enter / Space / Tab never confirm.",
-            ),
-            theme,
-        ));
         if let Some(error) = self.private_keys_error_block("", theme) {
             body = body.child(error);
         }
@@ -7656,39 +7661,7 @@ impl ShellView {
         } else {
             private_keys_tr("Remove Private Key")
         };
-        let compact_header = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .w_full()
-            .px_5()
-            .pt_3()
-            .pb_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.critical)
-                    .child(compact_title),
-            )
-            .child(pk_button(
-                "private-keys-remove-close",
-                SharedString::from(private_keys_tr("Back")),
-                PrivateKeysButtonKind::Secondary,
-                !pending,
-                false,
-                theme,
-                cx,
-                |this, window, cx| this.private_keys_cancel_remove(window, cx),
-            ));
+        let header = settings_style::form_page_header(compact_title, "", theme);
         let card = pk_card_mouse(
             div()
                 .id("private-keys-remove-card")
@@ -7730,12 +7703,12 @@ impl ShellView {
                             .justify_between()
                             .gap_3()
                             .w_full()
-                            .px_5()
-                            .pt_4()
-                            .pb_2()
+                            .px(px(settings_style::FORM_PAGE_PAD_X))
+                            .pt(px(24.0))
+                            .pb_4()
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(px(22.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.critical)
                                     .child(private_keys_tr(if pending_label {
@@ -7754,7 +7727,7 @@ impl ShellView {
                             )),
                     )
                 })
-                .when(self.tool_kind.is_some(), |el| el.child(compact_header))
+                .when(self.tool_kind.is_some(), |el| el.child(header))
                 .child(body)
                 .child(div().flex_none().w_full().h(px(1.0)).bg(theme.border))
                 .child(buttons),
@@ -11174,10 +11147,9 @@ mod tests {
             "fn private_keys_dialog_buttons(",
             "fn private_keys_error_block(",
         );
-        assert!(buttons_fn.contains(".flex_none()"));
+        assert!(buttons_fn.contains("settings_style::form_footer(theme)"));
         assert!(buttons_fn.contains(".justify_end()"));
-        assert!(buttons_fn.contains(".px_5()"));
-        assert!(buttons_fn.contains(".py_3()"));
+        assert!(!buttons_fn.contains(".px_5()"));
 
         // Every Host sub-dialog passes its own explicit height constant into
         // the shell, and builds footer buttons inside the card.
@@ -11386,25 +11358,24 @@ mod tests {
         assert!(!full_bleed.contains(".rounded"));
         assert!(!full_bleed.contains(".shadow"));
 
-        // Native sub-dialog shell: compact title row (13 px title + Back) in
-        // addition to the OS titlebar, and a flex card without a fixed height.
+        // Native sub-dialog shell: shared 22 px page header below the OS
+        // titlebar, and a flex card without a fixed height.
         let shell = region(
             "fn private_keys_dialog_shell(",
             "fn private_keys_dialog_buttons(",
         );
-        assert!(shell.contains("let compact_header"));
-        assert!(shell.contains("private_keys_tr(\"Back\")"));
-        assert!(shell.contains("text_size(px(13.0))"));
-        assert!(shell.contains(".when(self.tool_kind.is_some(), |el| el.child(compact_header))"));
+        assert!(shell.contains("settings_style::form_page_header(title, \"\", theme)"));
+        assert!(!shell.contains("private_keys_tr(\"Back\")"));
+        assert!(shell.contains(".when(self.tool_kind.is_some(), |el| el.child(header))"));
         assert!(shell.contains("el.flex_1()"));
         assert!(shell.contains(".min_h_0()"));
         let remove = region(
             "fn private_keys_remove_card(",
             "fn private_keys_row_menu_scrim(",
         );
-        assert!(remove.contains("let compact_header"));
-        assert!(remove.contains("private_keys_tr(\"Back\")"));
-        assert!(remove.contains(".when(self.tool_kind.is_some(), |el| el.child(compact_header))"));
+        assert!(remove.contains("settings_style::form_page_header(compact_title, \"\", theme)"));
+        assert!(!remove.contains("private_keys_tr(\"Back\")"));
+        assert!(remove.contains(".when(self.tool_kind.is_some(), |el| el.child(header))"));
 
         // All sub-dialog layers pass the native flag into the scrim helper.
         let overlay = region(

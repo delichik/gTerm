@@ -51,13 +51,12 @@ use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
+use super::settings_style::{self, FormButtonTone};
 use super::shell::ShellView;
 use super::state::{DockPanel, HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
 use super::theme::Theme;
-use super::transfers_panel::{
-    action_button, action_button_with, icon_action_button, icon_action_button_with,
-};
+use super::transfers_panel::{action_button_with, icon_action_button_with};
 use crate::terminal_input::quick_connect_prefer_text;
 
 // ---------------------------------------------------------------------------
@@ -2340,7 +2339,7 @@ pub enum LocalDialogKeyIntent {
 /// * new-folder / rename prompt: Enter submits, Escape closes;
 /// * destructive delete confirmation: **None** for every key — Enter, Space,
 ///   Tab, Escape and printable keys never confirm (or dismiss) it; only the
-///   explicit Cancel / red Delete mouse buttons act.
+///   explicit Cancel / tonal-danger Delete mouse buttons act.
 pub fn local_dialog_confirm_key(
     dialog: &SftpLocalDialog,
     key: &str,
@@ -3015,7 +3014,7 @@ pub fn sftp_prompt_activation(focus: SftpPromptFocus) -> SftpPromptActivation {
 }
 
 /// Focus inside the local destructive delete confirmation. Default Cancel: the
-/// red Delete button only runs after an explicit Tab moved the ring onto it.
+/// tonal-danger Delete button only runs after an explicit Tab moved the ring onto it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SftpDeleteFocus {
     #[default]
@@ -8306,7 +8305,7 @@ impl ShellView {
         if sftp.conflict.visible {
             // Conflict prompt: the card opens on Cancel; Tab walks Cancel →
             // Skip → Rename → Overwrite and Enter / Space only activate the
-            // focused button. Escape / × still dismiss through
+            // focused button. Escape / Cancel still dismiss through
             // `cancel_sftp_conflict` (the Host keeps conflicting paths
             // skipped). While a resolution / cancel is in flight every key is
             // swallowed.
@@ -8541,8 +8540,9 @@ impl ShellView {
             SftpLocalDialog::DeleteConfirm { .. } => {
                 // Destructive confirmation: opens on Cancel; Tab moves
                 // Cancel ↔ Delete and Enter / Space only activate the focused
-                // button. The red Delete button only runs after Tab explicitly
-                // moved the ring onto it. Esc cancels. Every key is consumed.
+                // button. The tonal-danger Delete button only runs after Tab
+                // explicitly moved the ring onto it. Esc cancels. Every key is
+                // consumed.
                 if plain {
                     match keystroke.key.as_str() {
                         "escape" | "esc" => self.close_sftp_local_dialog(cx),
@@ -8778,8 +8778,8 @@ impl ShellView {
         }
     }
 
-    /// Confirm the destructive remote delete (explicit red button only; Enter
-    /// and Space never reach this method).
+    /// Confirm the destructive remote delete (explicit tonal-danger button
+    /// only; Enter and Space never reach this method).
     ///
     /// The Host delete operations act on the *current* remote selection, not
     /// on arguments: before dispatching we verify that the Host selection is
@@ -8916,9 +8916,10 @@ impl ShellView {
 // Sub-dialog overlays
 // ---------------------------------------------------------------------------
 
-/// Full-window scrim. `on_scrim` is the action a left click outside the card
-/// dispatches (Cancel/Close); `None` swallows the click (conflict prompt has
-/// no implicit dismiss).
+/// Full-bleed native dialog root. The OS titlebar is the only window chrome
+/// and no scrim/backdrop is painted; `on_scrim` is the historical cancel
+/// action of the call site, while Escape and the footer actions own dismissal
+/// (destructive confirms only ever dismiss through their explicit Cancel).
 fn dialog_scrim(
     id: &'static str,
     card: Stateful<Div>,
@@ -8938,7 +8939,9 @@ fn dialog_scrim(
         .child(card)
 }
 
-/// Shared modal card chrome; clicks inside never count as scrim clicks.
+/// Full-bleed native dialog page: no fixed width / rounded border / shadow /
+/// scrim around it (OS titlebar is the only chrome). Clicks inside never
+/// count as scrim clicks.
 fn dialog_card(
     id: &'static str,
     width: f32,
@@ -8977,101 +8980,64 @@ fn dialog_card(
         )
 }
 
-/// Close-button wiring for [`dialog_header`]: Host-backed (properties / chmod /
-/// conflict dismiss) or purely local (new-folder / rename / delete prompts).
-enum DialogClose {
-    None,
-    Host {
-        id: SharedString,
-        action: ShellAction,
-        aria_key: &'static str,
-        enabled: bool,
-    },
-    Local {
-        id: &'static str,
-    },
+/// Native full-bleed dialog page header: the shared 22 px semibold title and
+/// 28 px page inset (`settings_style::form_page_header`). The OS titlebar owns
+/// the window title and close glyph, so there is no inner title row, ×, scrim
+/// or shadow card; every dialog keeps its Host/local cancel action in the
+/// footer (and on the existing Escape key path).
+fn dialog_header(theme: &Theme, title: &str) -> Div {
+    settings_style::form_page_header(title, "", theme)
 }
 
-/// Dialog title row, optionally with an icon close button on the right.
-fn dialog_header(
-    theme: &Theme,
-    title: &str,
-    close: DialogClose,
-    cx: &mut Context<ShellView>,
-) -> Div {
-    // Task-86: the native dialog titlebar carries the title + X; never paint a
-    // second title row / close glyph inside the dialog content.
-    let embedded = true;
-    if embedded {
-        let _ = (theme, title, close, cx);
-        return div();
-    }
-    let mut header = div()
+/// 8 px rounded read-only info group shared by the SFTP dialogs: a quiet
+/// `control_bg` surface with a hairline border. Rows are separated with
+/// `settings_style::divider`; mono path blocks sit on `input_bg`.
+fn dialog_info_group(theme: &Theme) -> Div {
+    div()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .h(px(44.0))
-        .flex_none()
+        .flex_col()
         .w_full()
-        .px_4()
-        .border_b_1()
+        .min_w_0()
+        .rounded(px(8.0))
+        .border_1()
         .border_color(theme.border)
-        .child(
-            div()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(SharedString::from(title.to_owned())),
-        );
-    match close {
-        DialogClose::None => {}
-        DialogClose::Host {
-            id,
-            action,
-            aria_key,
-            enabled,
-        } => {
-            header = header.child(icon_action_button(
-                id,
-                "close",
-                SharedString::from(sftp_tr(aria_key)),
-                SharedString::from(sftp_tr(aria_key)),
-                theme,
-                enabled,
-                action,
-                None,
-                cx,
-                24.0,
-            ));
-        }
-        DialogClose::Local { id } => {
-            header = header.child(
-                div()
-                    .id(id)
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(i18n::t("Cancel")))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            this.close_sftp_local_dialog(cx);
-                        }),
-                    )
-                    .child(icons::icon("close", 14.0, theme.text_secondary)),
-            );
-        }
-    }
-    header
+        .bg(theme.control_bg)
+        .overflow_hidden()
+}
+
+/// 30 px dialog action button wired to a Host `ShellAction`: shared
+/// `form_button` visuals (accent primary, neutral secondary, tonal danger;
+/// 6 px radius, 13 px semibold, focus ring on the border) with the historical
+/// accessible label/description and delayed tooltip. The Host action is
+/// dispatched unchanged on an explicit left click.
+#[allow(clippy::too_many_arguments)]
+fn dialog_action_button(
+    id: SharedString,
+    label: SharedString,
+    hint: SharedString,
+    tone: FormButtonTone,
+    enabled: bool,
+    focused: bool,
+    theme: &Theme,
+    action: ShellAction,
+    cx: &mut Context<ShellView>,
+) -> Stateful<Div> {
+    let tooltip: SharedString = if enabled { label.clone() } else { hint.clone() };
+    let button = settings_style::form_button(
+        id,
+        label.clone(),
+        label,
+        tone,
+        focused,
+        enabled,
+        theme,
+        cx,
+        move |this, window, cx| {
+            this.dispatch(action.clone(), window, cx);
+        },
+    )
+    .aria_description(hint);
+    accessibility::with_tooltip(button, tooltip, theme)
 }
 
 /// Localized entry-kind value for the SFTP Properties dialog. The Host projects
@@ -9088,12 +9054,14 @@ fn sftp_kind_display(kind: &str) -> String {
     }
 }
 
-/// Properties row: muted label column + wrapping value.
+/// Properties row inside the info group: 12 px muted label column + 13 px
+/// wrapping value (monospace for paths and permission strings).
 fn property_row(theme: &Theme, label_key: &'static str, value: &str, mono: bool) -> Div {
     let mut value_div = div()
         .flex_1()
         .min_w_0()
-        .text_xs()
+        .whitespace_normal()
+        .text_size(px(13.0))
         .text_color(theme.text_primary);
     if mono {
         value_div = value_div.font_family("Consolas");
@@ -9101,15 +9069,17 @@ fn property_row(theme: &Theme, label_key: &'static str, value: &str, mono: bool)
     div()
         .flex()
         .flex_row()
-        .items_center()
-        .gap_2()
+        .items_start()
+        .gap_3()
         .w_full()
         .min_w_0()
+        .px(px(12.0))
+        .py(px(6.0))
         .child(
             div()
                 .flex_none()
-                .w(px(72.0))
-                .text_xs()
+                .w(px(88.0))
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(i18n::t(label_key)),
         )
@@ -9123,69 +9093,55 @@ fn properties_overlay(
 ) -> Stateful<Div> {
     let p = &sftp.properties;
     let title = i18n::t("Properties");
-    let header = dialog_header(
-        theme,
-        title,
-        DialogClose::Host {
-            id: SharedString::from("sftp-properties-close-icon"),
-            action: close_properties_action(),
-            aria_key: "Close properties",
-            enabled: true,
-        },
-        cx,
-    );
+    let header = dialog_header(theme, title);
     let body = div()
         .id("sftp-properties-body")
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
         .flex_1()
         .min_h_0()
         .w_full()
-        .px_4()
-        .py_3()
+        .px(px(settings_style::FORM_PAGE_PAD_X))
+        .pb(px(12.0))
         .overflow_y_scroll()
-        .child(property_row(theme, "Name", &p.name_text, false))
-        .child(property_row(theme, "Path", &p.path_text, true))
-        .child(property_row(
-            theme,
-            "Kind",
-            &sftp_kind_display(&p.kind_text),
-            false,
-        ))
-        .child(property_row(theme, "Size", &p.size_text, false))
-        .child(property_row(theme, "Modified", &p.modified_text, false))
-        .child(property_row(
-            theme,
-            "Permissions",
-            &p.permissions_text,
-            true,
-        ));
-    let footer = div()
-        .flex()
-        .flex_row()
-        .items_center()
+        .child(
+            dialog_info_group(theme)
+                .child(property_row(theme, "Name", &p.name_text, false))
+                .child(settings_style::divider(theme))
+                .child(property_row(theme, "Path", &p.path_text, true))
+                .child(settings_style::divider(theme))
+                .child(property_row(
+                    theme,
+                    "Kind",
+                    &sftp_kind_display(&p.kind_text),
+                    false,
+                ))
+                .child(settings_style::divider(theme))
+                .child(property_row(theme, "Size", &p.size_text, false))
+                .child(settings_style::divider(theme))
+                .child(property_row(theme, "Modified", &p.modified_text, false))
+                .child(settings_style::divider(theme))
+                .child(property_row(
+                    theme,
+                    "Permissions",
+                    &p.permissions_text,
+                    true,
+                )),
+        );
+    let footer = settings_style::form_footer(theme)
         .justify_end()
         .gap_2()
-        .flex_none()
-        .w_full()
-        .px_4()
-        .py_3()
-        .border_t_1()
-        .border_color(theme.border)
-        .child(ShellView::focus_ring_wrap(
-            action_button(
-                SharedString::from("sftp-properties-close"),
-                SharedString::from(i18n::t("Close")),
-                SharedString::from(sftp_tr("Close properties")),
-                theme,
-                true,
-                close_properties_action(),
-                None,
-                cx,
-            ),
+        .child(dialog_action_button(
+            SharedString::from("sftp-properties-close"),
+            SharedString::from(i18n::t("Close")),
+            SharedString::from(sftp_tr("Close properties")),
+            FormButtonTone::Secondary,
+            true,
             true,
             theme,
+            close_properties_action(),
+            cx,
         ));
     let card = dialog_card(
         "sftp-properties-card",
@@ -9253,17 +9209,7 @@ fn chmod_overlay(
 ) -> Stateful<Div> {
     let chmod = &sftp.chmod;
     let title = i18n::t("Change Permissions");
-    let header = dialog_header(
-        theme,
-        title,
-        DialogClose::Host {
-            id: SharedString::from("sftp-chmod-close-icon"),
-            action: cancel_chmod_action(),
-            aria_key: "Close chmod",
-            enabled: true,
-        },
-        cx,
-    );
+    let header = dialog_header(theme, title);
 
     let host_mode = sanitize_octal_input(&chmod.mode_text);
     let draft = panel.chmod_draft.clone();
@@ -9281,30 +9227,12 @@ fn chmod_overlay(
         host_error
     };
 
-    let target_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .w_full()
-        .min_w_0()
-        .child(
-            div()
-                .flex_none()
-                .w(px(72.0))
-                .text_xs()
-                .text_color(theme.text_muted)
-                .child(i18n::t("Path")),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .font_family("Consolas")
-                .text_color(theme.text_primary)
-                .child(SharedString::from(chmod_target_text(&chmod.path_text))),
-        );
+    let target_group = dialog_info_group(theme).child(property_row(
+        theme,
+        "Path",
+        &chmod_target_text(&chmod.path_text),
+        true,
+    ));
     // Stage F / task-4: the chmod field is the dialog's focused field; keep its
     // caret row while an inline IME preedit is painted.
     let input_text = if draft.is_empty() && !super::ime_preedit::is_painting() {
@@ -9337,29 +9265,14 @@ fn chmod_overlay(
         )
         .font_family("Consolas")
     };
-    let input_box = div()
+    let field_focused = panel.chmod_focus == SftpChmodFocus::Field;
+    let input_box = settings_style::form_control_surface(theme, field_focused)
         .id("sftp-chmod-input")
         .role(Role::TextInput)
         .aria_label(SharedString::from(i18n::t("Permissions (octal)")))
         .aria_description(SharedString::from(sftp_tr(
             "The current permission mode is three octal digits (0-7), for example 755.",
         )))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .h(px(30.0))
-        .flex_1()
-        .min_w_0()
-        .px_2()
-        .rounded_md()
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(if panel.chmod_focus == SftpChmodFocus::Field {
-            theme.focus_ring
-        } else {
-            theme.input_border
-        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
@@ -9386,46 +9299,48 @@ fn chmod_overlay(
         .id("sftp-chmod-body")
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
         .flex_1()
         .min_h_0()
         .w_full()
-        .px_4()
-        .py_3()
+        .px(px(settings_style::FORM_PAGE_PAD_X))
+        .pb(px(12.0))
         .overflow_y_scroll()
-        .child(target_row)
+        .child(target_group)
         .child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
+                .flex_col()
+                .gap_1p5()
                 .w_full()
                 .min_w_0()
                 .child(
                     div()
-                        .flex_none()
-                        .w(px(72.0))
-                        .text_xs()
-                        .text_color(theme.text_muted)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
                         .child(i18n::t("Permissions (octal)")),
                 )
-                .child(input_box),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child(sftp_tr(
-                    "The current permission mode is three octal digits (0-7), for example 755.",
-                )),
+                .child(input_box)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(sftp_tr(
+                            "The current permission mode is three octal digits (0-7), for example 755.",
+                        )),
+                ),
         );
     if multi {
         body = body.child(
             div()
                 .w_full()
                 .min_w_0()
-                .text_xs()
+                .whitespace_normal()
+                .text_size(px(12.0))
                 .text_color(theme.caution)
                 .child(sftp_tr(
                     "The mode is applied to every selected remote entry.",
@@ -9433,99 +9348,44 @@ fn chmod_overlay(
         );
     }
     if !error_line.is_empty() {
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .w_full()
-                .min_w_0()
-                .child(icons::icon("warning", 14.0, theme.critical))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.critical)
-                        .child(SharedString::from(error_line)),
-                ),
-        );
+        body = body.child(local_error_line(theme, error_line));
     }
 
     let apply_enabled = sftp.selected_count > 0;
-    let cancel = action_button(
+    let cancel = dialog_action_button(
         SharedString::from("sftp-chmod-cancel"),
         SharedString::from(i18n::t("Cancel")),
         SharedString::from(sftp_tr("Close chmod")),
-        theme,
+        FormButtonTone::Secondary,
         true,
+        panel.chmod_focus == SftpChmodFocus::Cancel,
+        theme,
         cancel_chmod_action(),
-        None,
         cx,
     );
-    let apply_base = div()
-        .id("sftp-chmod-apply")
-        .role(Role::Button)
-        .aria_label(SharedString::from(i18n::t("Apply")))
-        .aria_description(SharedString::from(sftp_tr(
-            "The current permission mode is three octal digits (0-7), for example 755.",
-        )))
-        // E4: disabled while nothing is selected (real UIA IsEnabled=false).
-        .aria_disabled(!apply_enabled)
-        .h(px(24.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(i18n::t("Apply"));
-    let apply = if apply_enabled {
-        apply_base
-            .cursor_pointer()
-            .bg(theme.accent)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.sftp_chmod_apply(window, cx);
-                }),
-            )
-    } else {
-        apply_base
-            .cursor_not_allowed()
-            .bg(theme.control_bg.opacity(0.5))
-            .text_color(theme.text_disabled)
-            .opacity(0.55)
-    };
+    let apply = settings_style::form_button(
+        SharedString::from("sftp-chmod-apply"),
+        i18n::t("Apply"),
+        i18n::t("Apply"),
+        FormButtonTone::Primary,
+        panel.chmod_focus == SftpChmodFocus::Apply,
+        apply_enabled,
+        theme,
+        cx,
+        |this, window, cx| {
+            this.sftp_chmod_apply(window, cx);
+        },
+    )
+    .aria_description(SharedString::from(sftp_tr(
+        "The current permission mode is three octal digits (0-7), for example 755.",
+    )));
+    // E4: disabled while nothing is selected (real UIA IsEnabled=false) comes
+    // from `form_button`'s shared disabled chrome and AccessKit state.
     let apply = accessibility::with_tooltip(apply, SharedString::from(i18n::t("Apply")), theme);
-    let apply = if panel.chmod_focus == SftpChmodFocus::Apply {
-        apply.border_1().border_color(theme.focus_ring)
-    } else {
-        apply
-    };
-    let footer = div()
-        .flex()
-        .flex_row()
-        .items_center()
+    let footer = settings_style::form_footer(theme)
         .justify_end()
         .gap_2()
-        .flex_none()
-        .w_full()
-        .px_4()
-        .py_3()
-        .border_t_1()
-        .border_color(theme.border)
-        .child(ShellView::focus_ring_wrap(
-            cancel,
-            panel.chmod_focus == SftpChmodFocus::Cancel,
-            theme,
-        ))
+        .child(cancel)
         .child(apply);
 
     let card = dialog_card(
@@ -9557,6 +9417,9 @@ enum DialogButtonKind {
 
 /// Local SFTP dialog button with a closure handler (no `ShellAction`): used by
 /// the new-folder / rename prompt and the destructive delete confirmation.
+/// Visuals come from the shared 30 px `form_button` (accent primary, neutral
+/// secondary, tonal danger); the existing tooltip / disabled reason / ARIA
+/// description and click wiring stay on this helper.
 #[allow(clippy::too_many_arguments)]
 fn local_dialog_button(
     id: SharedString,
@@ -9565,75 +9428,38 @@ fn local_dialog_button(
     theme: &Theme,
     kind: DialogButtonKind,
     enabled: bool,
+    focused: bool,
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
     // E4: the disabled local dialog button (empty name, pending submit, ...)
     // stays announced with its reason and a real AccessKit disabled state.
     let tooltip: SharedString = if enabled { label.clone() } else { hint.clone() };
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .aria_description(hint)
-        .aria_disabled(!enabled)
-        .h(px(24.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(label);
-    if !enabled {
-        return accessibility::with_tooltip(
-            base.cursor_not_allowed()
-                .bg(theme.control_bg.opacity(0.5))
-                .text_color(theme.text_disabled)
-                .opacity(0.55),
-            tooltip,
-            theme,
-        );
-    }
-    let styled = match kind {
-        DialogButtonKind::Secondary => base
-            .cursor_pointer()
-            .bg(theme.control_bg)
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            }),
-        DialogButtonKind::Primary => base
-            .cursor_pointer()
-            .bg(theme.accent)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover)),
-        DialogButtonKind::Danger => base
-            .cursor_pointer()
-            .bg(theme.critical)
-            .text_color(theme.accent_text)
-            .hover(|style| style.opacity(0.9)),
+    let tone = match kind {
+        DialogButtonKind::Secondary => FormButtonTone::Secondary,
+        DialogButtonKind::Primary => FormButtonTone::Primary,
+        DialogButtonKind::Danger => FormButtonTone::Danger,
     };
-    accessibility::with_tooltip(
-        styled.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                on_click(this, window, cx);
-            }),
-        ),
-        tooltip,
+    let button = settings_style::form_button(
+        id,
+        label.clone(),
+        label,
+        tone,
+        focused,
+        enabled,
         theme,
+        cx,
+        on_click,
     )
+    .aria_description(hint);
+    accessibility::with_tooltip(button, tooltip, theme)
 }
 
-/// Modal scrim for the local SFTP prompts. `cancel_on_backdrop` closes the
-/// dialog on a backdrop left click when true (non-destructive prompts); when
-/// false (destructive delete confirm) the click is only swallowed.
+/// Full-bleed native root for the local SFTP prompts: the OS titlebar is the
+/// only window chrome and no scrim/backdrop is painted. `cancel_on_backdrop`
+/// records the historical intent (non-destructive prompts cancel on backdrop,
+/// destructive confirms swallow it) but no backdrop click path is rendered;
+/// the explicit Cancel/Close footer button and Escape policy stay unchanged.
 fn local_dialog_scrim(
     id: &'static str,
     card: Stateful<Div>,
@@ -9653,8 +9479,10 @@ fn local_dialog_scrim(
         .child(card)
 }
 
-/// Error line shared by the local prompt / delete overlays.
-fn local_error_line(theme: &Theme, error: &'static str) -> Div {
+/// Error line shared by the local prompt / delete / chmod overlays: 12 px
+/// critical text with the warning glyph.
+fn local_error_line(theme: &Theme, error: impl Into<SharedString>) -> Div {
+    let error: SharedString = error.into();
     div()
         .flex()
         .flex_row()
@@ -9668,16 +9496,16 @@ fn local_error_line(theme: &Theme, error: &'static str) -> Div {
                 .flex_1()
                 .min_w_0()
                 .whitespace_normal()
-                .text_xs()
+                .text_size(px(12.0))
                 .text_color(theme.critical)
-                .child(SharedString::from(sftp_tr(error).to_owned())),
+                .child(error),
         )
 }
 
 /// Local "New Folder" / "Rename" prompt (Phase 16). Single-line input:
 /// typing, Space, Backspace and Ctrl+V are handled in
-/// `handle_sftp_subdialog_key`; Enter submits (validated locally), Escape / × /
-/// backdrop cancel without any Host call.
+/// `handle_sftp_subdialog_key`; Enter submits (validated locally), Escape and
+/// the footer Cancel close without any Host call.
 #[allow(clippy::too_many_arguments)]
 fn local_prompt_overlay(
     theme: &Theme,
@@ -9692,42 +9520,26 @@ fn local_prompt_overlay(
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let title = i18n::t(kind.title());
-    let header = dialog_header(
-        theme,
-        title,
-        DialogClose::Local {
-            id: "sftp-prompt-close",
-        },
-        cx,
-    );
+    let header = dialog_header(theme, title);
     let label = i18n::t(kind.field_label());
     let placeholder = i18n::t(kind.placeholder());
     let hint = i18n::t(kind.hint());
 
-    let mut body = div()
-        .id("sftp-prompt-body")
-        .flex()
-        .flex_col()
-        .gap_2()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .px_4()
-        .py_3()
-        .overflow_y_scroll();
-
-    // Context: what is being renamed, or where the folder will be created.
-    if kind == SftpPromptKind::Rename {
+    // Context: what is being renamed, or where the folder will be created,
+    // grouped in the quiet 8 px info block shared by the SFTP dialogs.
+    let context = if kind == SftpPromptKind::Rename {
         let name = target_name.trim();
         let name = if name.is_empty() { "—" } else { name };
         let path = target_path.trim();
-        body = body.child(
+        dialog_info_group(theme).child(
             div()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .w_full()
                 .min_w_0()
+                .px(px(12.0))
+                .py(px(10.0))
                 .child(
                     div()
                         .text_size(px(12.0))
@@ -9738,8 +9550,8 @@ fn local_prompt_overlay(
                     div()
                         .w_full()
                         .min_w_0()
-                        .truncate()
-                        .text_xs()
+                        .whitespace_normal()
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child(SharedString::from(name.to_owned())),
@@ -9749,72 +9561,60 @@ fn local_prompt_overlay(
                         .w_full()
                         .min_w_0()
                         .whitespace_normal()
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .font_family("Consolas")
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(path.to_owned())),
                 ),
-        );
+        )
     } else {
-        body = body.child(
+        dialog_info_group(theme).child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
+                .flex_col()
                 .gap_1()
                 .w_full()
                 .min_w_0()
+                .px(px(12.0))
+                .py(px(10.0))
                 .child(
                     div()
-                        .flex_none()
                         .text_size(px(12.0))
                         .text_color(theme.text_muted)
                         .child(sftp_tr("Current remote directory:")),
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(12.0))
+                        .whitespace_normal()
+                        .text_size(px(12.5))
                         .font_family("Consolas")
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(remote_dir.trim().to_owned())),
                 ),
-        );
-    }
+        )
+    };
 
-    body = body.child(
-        div()
-            .text_size(px(12.0))
-            .text_color(theme.text_secondary)
-            .child(SharedString::from(label.to_owned())),
-    );
-    let mut input = div()
+    let mut body = div()
+        .id("sftp-prompt-body")
+        .flex()
+        .flex_col()
+        .gap_3()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .px(px(settings_style::FORM_PAGE_PAD_X))
+        .pb(px(12.0))
+        .overflow_y_scroll()
+        .child(context);
+
+    let field_focused = focus == SftpPromptFocus::Field;
+    let mut input = settings_style::form_control_surface(theme, field_focused)
         .id("sftp-prompt-input")
         .role(Role::TextInput)
         .aria_label(SharedString::from(label.to_owned()))
         .aria_description(SharedString::from(hint.to_owned()))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .h(px(30.0))
-        .w_full()
-        .min_w_0()
-        .px_2()
-        .rounded_md()
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(if focus == SftpPromptFocus::Field {
-            if error.is_some() {
-                theme.critical
-            } else {
-                theme.focus_ring
-            }
-        } else {
-            theme.input_border
-        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
@@ -9827,6 +9627,9 @@ fn local_prompt_overlay(
                 );
             }),
         );
+    if field_focused && error.is_some() {
+        input = input.border_color(theme.critical);
+    }
     // Stage F / task-4: the prompt field is focused; keep its caret row while
     // an inline IME preedit is painted.
     if value.is_empty() && !super::ime_preedit::is_painting() {
@@ -9835,7 +9638,7 @@ fn local_prompt_overlay(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(12.0))
+                    .text_size(px(13.0))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(placeholder.to_owned())),
             )
@@ -9853,59 +9656,60 @@ fn local_prompt_overlay(
             },
         ));
     }
-    body = body.child(input).child(
+    body = body.child(
         div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
             .w_full()
             .min_w_0()
-            .whitespace_normal()
-            .text_size(px(12.0))
-            .text_color(theme.text_muted)
-            .child(SharedString::from(hint.to_owned())),
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(SharedString::from(label.to_owned())),
+            )
+            .child(input)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(hint.to_owned())),
+            ),
     );
     if let Some(error) = error {
-        body = body.child(local_error_line(theme, error));
+        body = body.child(local_error_line(theme, sftp_tr(error)));
     }
 
-    let cancel = ShellView::focus_ring_wrap(
-        local_dialog_button(
-            SharedString::from("sftp-prompt-cancel"),
-            SharedString::from(i18n::t("Cancel")),
-            SharedString::from(i18n::t("Cancel")),
-            theme,
-            DialogButtonKind::Secondary,
-            true,
-            cx,
-            |this, _window, cx| this.close_sftp_local_dialog(cx),
-        ),
+    let cancel = local_dialog_button(
+        SharedString::from("sftp-prompt-cancel"),
+        SharedString::from(i18n::t("Cancel")),
+        SharedString::from(i18n::t("Cancel")),
+        theme,
+        DialogButtonKind::Secondary,
+        true,
         focus == SftpPromptFocus::Cancel,
-        theme,
+        cx,
+        |this, _window, cx| this.close_sftp_local_dialog(cx),
     );
-    let primary = ShellView::focus_ring_wrap(
-        local_dialog_button(
-            SharedString::from("sftp-prompt-primary"),
-            SharedString::from(i18n::t(kind.primary_label())),
-            SharedString::from(i18n::t(kind.primary_label())),
-            theme,
-            DialogButtonKind::Primary,
-            true,
-            cx,
-            |this, window, cx| this.submit_sftp_local_prompt(window, cx),
-        ),
+    let primary = local_dialog_button(
+        SharedString::from("sftp-prompt-primary"),
+        SharedString::from(i18n::t(kind.primary_label())),
+        SharedString::from(i18n::t(kind.primary_label())),
+        theme,
+        DialogButtonKind::Primary,
+        true,
         focus == SftpPromptFocus::Primary,
-        theme,
+        cx,
+        |this, window, cx| this.submit_sftp_local_prompt(window, cx),
     );
-    let footer = div()
-        .flex()
-        .flex_row()
-        .items_center()
+    let footer = settings_style::form_footer(theme)
         .justify_end()
         .gap_2()
-        .flex_none()
-        .w_full()
-        .px_4()
-        .py_3()
-        .border_t_1()
-        .border_color(theme.border)
         .child(cancel)
         .child(primary);
 
@@ -9923,9 +9727,9 @@ fn local_prompt_overlay(
 }
 
 /// Local destructive delete confirmation (Phase 16). No Enter / Space / Tab /
-/// Escape shortcut confirms or closes it: only the explicit red Delete button
-/// dispatches (Cancel closes). The dialog shows the captured target(s) and the
-/// destructive consequence.
+/// Escape shortcut confirms or closes it: only the explicit tonal-danger
+/// Delete button dispatches (Cancel closes). The dialog shows the captured
+/// target(s), the mono path block and the destructive consequence.
 fn delete_confirm_overlay(
     theme: &Theme,
     names_text: &str,
@@ -9936,54 +9740,32 @@ fn delete_confirm_overlay(
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
     let title = sftp_tr("Delete Remote Entry");
-    let header = dialog_header(theme, title, DialogClose::None, cx);
-    let mut body = div()
-        .id("sftp-delete-body")
-        .flex()
-        .flex_col()
-        .gap_2()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .px_4()
-        .py_3()
-        .overflow_y_scroll()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .min_w_0()
-                .child(icons::icon("warning", 16.0, theme.critical))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(SharedString::from(names_text.to_owned())),
-                ),
-        );
+    let header = dialog_header(theme, title);
+    let mut info = dialog_info_group(theme).child(
+        div()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .px(px(12.0))
+            .py(px(10.0))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child(SharedString::from(names_text.to_owned())),
+    );
     if count > 1 {
         let mut list = div()
             .id("sftp-delete-paths")
             .flex()
             .flex_col()
-            .gap_0p5()
+            .gap_1()
             .w_full()
             .min_w_0()
             .max_h(px(140.0))
             .overflow_y_scroll()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(theme.input_border);
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(theme.input_bg);
         if paths.is_empty() {
             list = list.child(
                 div()
@@ -9998,8 +9780,8 @@ fn delete_confirm_overlay(
                         .id(SharedString::from(format!("sftp-delete-path-{index}")))
                         .w_full()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(12.0))
+                        .whitespace_normal()
+                        .text_size(px(12.5))
                         .font_family("Consolas")
                         .text_color(theme.text_primary)
                         .aria_label(SharedString::from(path.clone()))
@@ -10007,17 +9789,20 @@ fn delete_confirm_overlay(
                 );
             }
         }
-        body = body.child(list);
+        info = info.child(settings_style::divider(theme)).child(list);
     } else {
         let path = paths.first().map(String::as_str).unwrap_or("");
-        body = body.child(
+        info = info.child(settings_style::divider(theme)).child(
             div()
                 .w_full()
                 .min_w_0()
                 .whitespace_normal()
-                .text_size(px(12.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .bg(theme.input_bg)
+                .text_size(px(12.5))
                 .font_family("Consolas")
-                .text_color(theme.text_secondary)
+                .text_color(theme.text_primary)
                 .child(SharedString::from(path.to_owned())),
         );
     }
@@ -10031,60 +9816,79 @@ fn delete_confirm_overlay(
     } else {
         i18n::t("This permanently removes the remote entry.").to_owned()
     };
-    body = body.child(
-        div()
-            .w_full()
-            .min_w_0()
-            .whitespace_normal()
-            .text_size(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.critical)
-            .child(SharedString::from(hint)),
-    );
-    if let Some(error) = error {
-        body = body.child(local_error_line(theme, error));
-    }
-
-    let cancel = ShellView::focus_ring_wrap(
-        local_dialog_button(
-            SharedString::from("sftp-delete-cancel"),
-            SharedString::from(i18n::t("Cancel")),
-            SharedString::from(i18n::t("Cancel")),
-            theme,
-            DialogButtonKind::Secondary,
-            true,
-            cx,
-            |this, _window, cx| this.close_sftp_local_dialog(cx),
-        ),
-        focus == SftpDeleteFocus::Cancel,
-        theme,
-    );
-    let delete = ShellView::focus_ring_wrap(
-        local_dialog_button(
-            SharedString::from("sftp-delete-confirm"),
-            SharedString::from(i18n::t("Delete")),
-            SharedString::from(sftp_tr("Delete Remote Entry")),
-            theme,
-            DialogButtonKind::Danger,
-            true,
-            cx,
-            |this, window, cx| this.confirm_sftp_delete(window, cx),
-        ),
-        focus == SftpDeleteFocus::Delete,
-        theme,
-    );
-    let footer = div()
+    // Tonal-danger statement: critical wash + hairline + warning glyph, the
+    // same quiet Ink & Paper danger vocabulary as the auth warning banner and
+    // the tonal-danger Delete button (never a large solid red fill).
+    let warning = div()
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .min_w_0()
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(theme.critical.opacity(0.10))
+        .border_1()
+        .border_color(theme.critical.opacity(0.45))
+        .child(
+            div()
+                .flex_none()
+                .pt(px(1.0))
+                .child(icons::icon("warning", 16.0, theme.critical)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.critical)
+                .child(SharedString::from(hint)),
+        );
+    let mut body = div()
+        .id("sftp-delete-body")
+        .flex()
+        .flex_col()
+        .gap_3()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .px(px(settings_style::FORM_PAGE_PAD_X))
+        .pb(px(12.0))
+        .overflow_y_scroll()
+        .child(info)
+        .child(warning);
+    if let Some(error) = error {
+        body = body.child(local_error_line(theme, sftp_tr(error)));
+    }
+
+    let cancel = local_dialog_button(
+        SharedString::from("sftp-delete-cancel"),
+        SharedString::from(i18n::t("Cancel")),
+        SharedString::from(i18n::t("Cancel")),
+        theme,
+        DialogButtonKind::Secondary,
+        true,
+        focus == SftpDeleteFocus::Cancel,
+        cx,
+        |this, _window, cx| this.close_sftp_local_dialog(cx),
+    );
+    let delete = local_dialog_button(
+        SharedString::from("sftp-delete-confirm"),
+        SharedString::from(i18n::t("Delete")),
+        SharedString::from(sftp_tr("Delete Remote Entry")),
+        theme,
+        DialogButtonKind::Danger,
+        true,
+        focus == SftpDeleteFocus::Delete,
+        cx,
+        |this, window, cx| this.confirm_sftp_delete(window, cx),
+    );
+    let footer = settings_style::form_footer(theme)
         .justify_end()
         .gap_2()
-        .flex_none()
-        .w_full()
-        .px_4()
-        .py_3()
-        .border_t_1()
-        .border_color(theme.border)
         .child(cancel)
         .child(delete);
 
@@ -10111,22 +9915,12 @@ fn conflict_overlay(
 ) -> Stateful<Div> {
     let conflict = &sftp.conflict;
     let title = i18n::t("Resolve conflicts");
-    // Dismiss paths: the × close button, Escape and a backdrop click all send
+    // Dismiss paths: Escape and the footer Cancel both send
     // `cancel_sftp_conflict([])` (the Host keeps the conflicting paths
     // skipped). Enter / Space never resolve a choice; only the explicit
-    // policy buttons do. While a resolution is in flight, every button,
-    // close, backdrop and key is ignored until the Host answers.
-    let header = dialog_header(
-        theme,
-        title,
-        DialogClose::Host {
-            id: SharedString::from("sftp-conflict-close-icon"),
-            action: cancel_conflict_action(),
-            aria_key: "Cancel conflict resolution",
-            enabled: !pending,
-        },
-        cx,
-    );
+    // policy buttons do. While a resolution is in flight, every button and key
+    // is ignored until the Host answers.
+    let header = dialog_header(theme, title);
     let headline = fill_template(
         i18n::t("{0} destination path(s) already exist."),
         &[&conflict.count.to_string()],
@@ -10143,21 +9937,21 @@ fn conflict_overlay(
         .id("sftp-conflict-paths")
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
         .w_full()
         .min_w_0()
         .max_h(px(140.0))
         .overflow_y_scroll()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(theme.input_border);
+        .px(px(12.0))
+        .py(px(8.0))
+        .bg(theme.input_bg);
     if conflict.paths.is_empty() {
         paths = paths.child(
             div()
-                .text_size(px(12.0))
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(12.5))
                 .font_family("Consolas")
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(conflict.paths_text.clone())),
@@ -10169,8 +9963,8 @@ fn conflict_overlay(
                     .id(SharedString::from(format!("sftp-conflict-path-{index}")))
                     .w_full()
                     .min_w_0()
-                    .truncate()
-                    .text_size(px(12.0))
+                    .whitespace_normal()
+                    .text_size(px(12.5))
                     .font_family("Consolas")
                     .text_color(theme.text_primary)
                     .aria_label(SharedString::from(path.clone()))
@@ -10179,21 +9973,36 @@ fn conflict_overlay(
         }
     }
 
+    let paths_group = dialog_info_group(theme)
+        .child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_secondary)
+                .child(i18n::t("Conflicting paths")),
+        )
+        .child(settings_style::divider(theme))
+        .child(paths);
+
     let body = div()
         .id("sftp-conflict-body")
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
         .flex_1()
         .min_h_0()
         .w_full()
-        .px_4()
-        .py_3()
+        .px(px(settings_style::FORM_PAGE_PAD_X))
+        .pb(px(12.0))
         .overflow_y_scroll()
         .child(
             div()
                 .w_full()
                 .min_w_0()
+                .whitespace_normal()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
@@ -10203,29 +10012,27 @@ fn conflict_overlay(
             div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .gap_1()
                 .w_full()
                 .min_w_0()
-                .child(icons::icon("sync", 14.0, theme.text_secondary))
+                .child(div().flex_none().pt(px(1.0)).child(icons::icon(
+                    "sync",
+                    14.0,
+                    theme.text_secondary,
+                )))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .whitespace_normal()
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .font_family("Consolas")
                         .text_color(theme.text_secondary)
                         .child(SharedString::from(route)),
                 ),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .child(i18n::t("Conflicting paths")),
-        )
-        .child(paths)
+        .child(paths_group)
         .child(
             div()
                 .w_full()
@@ -10238,120 +10045,81 @@ fn conflict_overlay(
                 )),
         );
 
-    let cancel = action_button(
+    let cancel = dialog_action_button(
         SharedString::from("sftp-conflict-cancel"),
         SharedString::from(i18n::t("Cancel")),
         SharedString::from(i18n::t("Cancel")),
-        theme,
+        FormButtonTone::Secondary,
         !pending,
+        focus == SftpConflictFocus::Cancel,
+        theme,
         cancel_conflict_action(),
-        None,
         cx,
     );
-    let skip = action_button(
+    let skip = dialog_action_button(
         SharedString::from("sftp-conflict-skip"),
         SharedString::from(i18n::t(ConflictChoice::Skip.label())),
         SharedString::from(i18n::t(ConflictChoice::Skip.label())),
-        theme,
+        FormButtonTone::Secondary,
         !pending,
+        focus == SftpConflictFocus::Skip,
+        theme,
         resolve_conflict_action(ConflictChoice::Skip),
-        None,
         cx,
     );
-    let rename = action_button(
+    let rename = dialog_action_button(
         SharedString::from("sftp-conflict-rename"),
         SharedString::from(i18n::t(ConflictChoice::Rename.label())),
         SharedString::from(i18n::t(ConflictChoice::Rename.label())),
-        theme,
+        FormButtonTone::Secondary,
         !pending,
+        focus == SftpConflictFocus::Rename,
+        theme,
         resolve_conflict_action(ConflictChoice::Rename),
-        None,
         cx,
     );
     let overwrite_label = SharedString::from(i18n::t(ConflictChoice::Overwrite.label()));
-    let overwrite_tip: SharedString = overwrite_label.clone();
-    let overwrite_base = div()
-        .id("sftp-conflict-overwrite")
-        .role(Role::Button)
-        .aria_label(overwrite_label.clone())
-        .aria_description(overwrite_label.clone())
-        // E4: disabled while the conflict resolution is in flight.
-        .aria_disabled(pending)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(24.0))
-        .px_3()
-        .rounded_md()
-        .bg(theme.critical)
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.accent_text)
-        .child(overwrite_label);
-    let overwrite = if pending {
-        overwrite_base.cursor_not_allowed().opacity(0.55)
-    } else {
-        overwrite_base
-            .cursor_pointer()
-            .hover(|style| style.opacity(0.9))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(
-                        resolve_conflict_action(ConflictChoice::Overwrite),
-                        window,
-                        cx,
-                    );
-                }),
-            )
-    };
-    let overwrite = accessibility::with_tooltip(overwrite, overwrite_tip, theme);
+    // E4: disabled while the conflict resolution is in flight; the shared
+    // tonal-danger button reports the real AccessKit disabled state and takes
+    // no click/hover while pending.
+    let overwrite = settings_style::form_button(
+        SharedString::from("sftp-conflict-overwrite"),
+        overwrite_label.clone(),
+        overwrite_label.clone(),
+        FormButtonTone::Danger,
+        focus == SftpConflictFocus::Overwrite,
+        !pending,
+        theme,
+        cx,
+        |this, window, cx| {
+            this.dispatch(
+                resolve_conflict_action(ConflictChoice::Overwrite),
+                window,
+                cx,
+            );
+        },
+    )
+    .aria_description(overwrite_label.clone());
+    let overwrite = accessibility::with_tooltip(overwrite, overwrite_label, theme);
 
-    let footer = div()
-        .flex()
-        .flex_row()
-        .items_center()
+    let footer = settings_style::form_footer(theme)
         .justify_end()
         .gap_2()
-        .flex_none()
-        .w_full()
-        .px_4()
-        .py_3()
-        .border_t_1()
-        .border_color(theme.border)
         .when(pending, |el| {
             el.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(sftp_tr("Resolving conflict…")),
             )
         })
-        .child(ShellView::focus_ring_wrap(
-            cancel,
-            focus == SftpConflictFocus::Cancel,
-            theme,
-        ))
-        .child(ShellView::focus_ring_wrap(
-            skip,
-            focus == SftpConflictFocus::Skip,
-            theme,
-        ))
-        .child(ShellView::focus_ring_wrap(
-            rename,
-            focus == SftpConflictFocus::Rename,
-            theme,
-        ))
-        .child(if focus == SftpConflictFocus::Overwrite {
-            overwrite.border_1().border_color(theme.focus_ring)
-        } else {
-            overwrite
-        });
+        .child(cancel)
+        .child(skip)
+        .child(rename)
+        .child(overwrite);
 
     let card = dialog_card(
         "sftp-conflict-card",
@@ -10363,8 +10131,8 @@ fn conflict_overlay(
     .child(header)
     .child(body)
     .child(footer);
-    // Backdrop click dismisses (cancels) the prompt unless a resolution is
-    // already in flight. Escape does the same through the key handler.
+    // No painted scrim/backdrop; Escape and the footer Cancel dismiss unless a
+    // resolution is already in flight.
     dialog_scrim(
         "sftp-conflict-scrim",
         card,
@@ -14338,6 +14106,88 @@ mod sftp_inline_edit_tests {
         ));
         let caps = panel.text_menu_caps_prompt();
         assert!(caps.has_selection && caps.has_text && caps.editable && !caps.masked);
+    }
+
+    #[test]
+    fn sftp_deep_dialogs_use_shared_ink_paper_page_chrome() {
+        let source = include_str!("sftp_panel.rs");
+        let region = |start: &str, end: &str| -> &str {
+            let begin = source
+                .find(start)
+                .unwrap_or_else(|| panic!("missing {start}"));
+            let rest = &source[begin..];
+            let finish = rest
+                .find(end)
+                .unwrap_or_else(|| panic!("missing end marker {end} after {start}"));
+            &rest[..finish]
+        };
+
+        // Native full-bleed header: the shared 22 px page title, with the OS
+        // titlebar as the only chrome (no inner × / second title row).
+        let header = region("fn dialog_header(", "fn dialog_info_group(");
+        assert!(header.contains("settings_style::form_page_header(title, \"\", theme)"));
+        assert!(!header.contains("icons::icon(\"close\""));
+
+        // Properties / chmod / prompt / delete / conflict all pin the shared
+        // 56 px footer, 28 px page inset, 8 px info group, 32 px control
+        // surface and 30 px form buttons.
+        let overlays = region(
+            "fn properties_overlay(",
+            "/// Debug helper so tests can describe chmod routing plans.",
+        );
+        assert_eq!(
+            overlays
+                .matches("settings_style::form_footer(theme)")
+                .count(),
+            5
+        );
+        assert_eq!(
+            overlays
+                .matches("px(settings_style::FORM_PAGE_PAD_X)")
+                .count(),
+            5
+        );
+        assert_eq!(
+            overlays
+                .matches("settings_style::form_control_surface(theme, field_focused)")
+                .count(),
+            2
+        );
+        assert_eq!(overlays.matches("dialog_info_group(theme)").count(), 6);
+        assert!(!overlays.contains(".h(px(30.0))"));
+        assert!(!overlays.contains(".h(px(24.0))"));
+
+        // Action buttons come from the shared 30 px `form_button`; danger is
+        // the tonal critical treatment, never a solid red fill.
+        let host_buttons = region("fn dialog_action_button(", "/// Localized entry-kind value");
+        assert!(host_buttons.contains("settings_style::form_button("));
+        let local_buttons = region(
+            "fn local_dialog_button(",
+            "/// Full-bleed native root for the local SFTP prompts",
+        );
+        assert!(local_buttons.contains("settings_style::form_button("));
+        assert!(local_buttons.contains("DialogButtonKind::Danger => FormButtonTone::Danger"));
+        assert!(overlays.contains("FormButtonTone::Danger"));
+        assert!(!overlays.contains(".bg(theme.critical)"));
+        assert!(overlays.contains(".bg(theme.critical.opacity(0.10))"));
+        assert!(overlays.contains(".border_color(theme.critical.opacity(0.45))"));
+
+        // Input identity / IME caret / right-click wiring and the scrollable
+        // path lists + long-path wrapping stay intact.
+        for needle in [
+            "sftp-chmod-input",
+            "sftp-prompt-input",
+            "TextMenuTarget::SftpChmod",
+            "TextMenuTarget::SftpPrompt",
+            "text_edit::line_with_caret(",
+            "is_painting()",
+            "sftp-delete-paths",
+            "sftp-conflict-paths",
+            ".max_h(px(140.0))",
+            ".whitespace_normal()",
+        ] {
+            assert!(overlays.contains(needle), "missing {needle}");
+        }
     }
 }
 

@@ -7,6 +7,7 @@ pub mod accessibility;
 pub mod auth_dialogs;
 pub mod context_menu_anchor;
 pub mod dataflow;
+pub mod dialog_style;
 pub mod dock_resize;
 pub mod find_dialog;
 pub mod folder_editor;

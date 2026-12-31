@@ -1964,20 +1964,24 @@ fn folder_button(
         .aria_label(label)
         // E4: real AccessKit disabled state while the action is gated.
         .aria_disabled(!enabled)
-        .h(px(28.0))
+        .h(px(super::settings_style::FORM_BUTTON_H))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs();
+        .px(px(14.0))
+        .rounded(px(super::settings_style::FORM_RADIUS))
+        .text_size(px(13.0));
     button = match kind {
         FolderButtonKind::Primary => button
             .bg(theme.accent)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.accent_text),
-        FolderButtonKind::Secondary => button.bg(theme.control_bg).text_color(theme.text_secondary),
+        FolderButtonKind::Secondary => button
+            .bg(theme.control_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(theme.text_secondary),
     };
     if enabled {
         button = button
@@ -1996,7 +2000,12 @@ fn folder_button(
                 }),
             );
     } else {
-        button = button.opacity(0.5).cursor_not_allowed();
+        button = button
+            .bg(theme.control_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(theme.text_disabled)
+            .cursor_not_allowed();
     }
     // E4: delayed hover hint mirrors the localized accessible label.
     accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
@@ -2008,7 +2017,7 @@ fn folder_button(
 #[allow(clippy::too_many_arguments)]
 fn folder_toggle_pill(
     id: SharedString,
-    label: &'static str,
+    _label: &'static str,
     aria_label: SharedString,
     checked: bool,
     enabled: bool,
@@ -2016,7 +2025,6 @@ fn folder_toggle_pill(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let label = folder_tr(label);
     let mut el = div()
         .id(id)
         .role(Role::Switch)
@@ -2029,18 +2037,17 @@ fn folder_toggle_pill(
             gpui::Toggled::False
         })
         .flex()
-        .flex_row()
         .items_center()
-        .gap_2()
+        .justify_center()
         .flex_none()
-        .text_size(px(13.0))
-        .text_color(theme.text_primary)
-        .child(label)
+        .size(px(44.0))
+        .h(px(28.0))
+        .rounded(px(super::settings_style::FORM_RADIUS))
         .child(super::settings_style::switch_control(theme, checked));
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(move |style| style.text_color(theme.text_primary))
+            .hover(move |style| style.bg(theme.hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, window, cx| {
@@ -2049,7 +2056,7 @@ fn folder_toggle_pill(
                 }),
             );
     } else {
-        el = el.opacity(0.5).cursor_not_allowed();
+        el = el.cursor_not_allowed();
     }
     el
 }
@@ -2084,10 +2091,10 @@ fn folder_input(
         .items_center()
         .gap_1()
         .w_full()
-        .min_h(px(32.0))
-        .px_3()
+        .min_h(px(super::settings_style::FORM_CONTROL_H))
+        .px(px(10.0))
         .py_1()
-        .rounded_md()
+        .rounded(px(super::settings_style::FORM_RADIUS))
         .bg(theme.input_bg)
         .border_1()
         .border_color(if active {
@@ -2128,7 +2135,7 @@ fn folder_input(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child(placeholder),
         );
@@ -2139,7 +2146,7 @@ fn folder_input(
         el = el.child(text_edit::line_with_caret(
             value,
             caret,
-            14.0,
+            13.0,
             theme.text_primary,
             theme.accent,
             Rgba {
@@ -2153,7 +2160,7 @@ fn folder_input(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(value.to_owned())),
         );
@@ -2926,25 +2933,16 @@ impl ShellView {
 
         let view = self.state().folder_editor.clone();
         let header = self.folder_editor_header(&view, theme, cx);
+        let native_header =
+            (self.tool_kind.is_some()).then(|| self.folder_editor_page_header(&view, theme));
         let footer = self.folder_editor_footer(&view, theme, cx);
         let aria_label = folder_dialog_label(&view);
 
-        let mut body = div()
-            .id("folder-editor-body")
-            .flex()
-            .flex_col()
-            .gap_4()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .px_5()
-            .py_4()
-            .overflow_y_scroll();
+        let mut body = super::settings_style::form_content_body("folder-editor-body");
         if view.is_new {
             // The native tool window has no in-card header (OS titlebar only),
-            // so the new-folder title + name input live at the top of the body.
-            let show_heading = self.tool_kind.is_some();
-            body = body.child(self.folder_editor_new_name_block(&view, theme, show_heading, cx));
+            // so the page header + name input live at the top of the body.
+            body = body.child(self.folder_editor_new_name_block(&view, theme, false, cx));
         }
         body = body.child(self.folder_editor_group(
             &view,
@@ -2971,7 +2969,7 @@ impl ShellView {
             cx,
         ));
 
-        let card = div()
+        let mut card = div()
             .id("folder-editor-card")
             .role(Role::Dialog)
             .aria_label(aria_label)
@@ -3010,10 +3008,14 @@ impl ShellView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .when(self.tool_kind.is_none(), |el| el.child(header))
-            .child(body)
-            .child(footer);
+            );
+        if let Some(page_header) = native_header {
+            card = card.child(page_header);
+        }
+        if self.tool_kind.is_none() {
+            card = card.child(header);
+        }
+        card = card.child(body).child(footer);
 
         let picker = self.folder_editor.theme_picker.clone();
         if self.tool_kind.is_some() {
@@ -3135,9 +3137,9 @@ impl ShellView {
             .justify_between()
             .gap_3()
             .w_full()
-            .px_5()
-            .pt_4()
-            .pb_3()
+            .px(px(super::settings_style::FORM_PAGE_PAD_X))
+            .pt(px(24.0))
+            .pb_4()
             .child(
                 div()
                     .flex()
@@ -3147,7 +3149,7 @@ impl ShellView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(16.0))
+                            .text_size(px(22.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_primary)
                             .child(title),
@@ -3155,6 +3157,21 @@ impl ShellView {
                     .when(has_meta, |el| el.child(meta)),
             )
             .child(close)
+    }
+
+    /// Native-window page header: same 22 px title + one-line description /
+    /// folder path inset as Settings and Session Editor. The embedded overlay
+    /// keeps `folder_editor_header` (which also carries its close button).
+    fn folder_editor_page_header(&self, view: &FolderEditorView, theme: &Theme) -> Div {
+        let title = folder_tr(view.title());
+        let description = if view.is_new {
+            folder_tr("Create a folder for saved sessions.").to_owned()
+        } else if !view.path_text.trim().is_empty() {
+            view.path_text.trim().to_owned()
+        } else {
+            folder_tr("Defaults inherited by sessions in this folder.").to_owned()
+        };
+        super::settings_style::form_page_header(title, description, theme)
     }
 
     /// New-folder mode: optional title block (native tool window only) + the
@@ -3202,9 +3219,9 @@ impl ShellView {
                 .child(
                     div()
                         .w_full()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
+                        .text_color(theme.text_secondary)
                         .child(label),
                 )
                 .child(input),
@@ -3245,9 +3262,9 @@ impl ShellView {
                 div()
                     .w_full()
                     .flex_none()
-                    .px_3()
+                    .px(px(16.0))
                     .py_2p5()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(folder_tr("No settings.")),
             );
@@ -3258,15 +3275,7 @@ impl ShellView {
                     .child(self.folder_editor_row(view, field, theme, cx));
             }
         }
-        let col = div().flex().flex_col().gap_2().w_full().flex_none().child(
-            div()
-                .w_full()
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(folder_tr(title)),
-        );
-        col.child(card)
+        super::settings_style::form_section(folder_tr(title), "", card, theme)
     }
 
     /// One Settings-style value row: label (+ palette swatches) on the left,
@@ -3290,6 +3299,7 @@ impl ShellView {
         let header = div().flex().flex_col().gap_0p5().flex_1().min_w_0().child(
             div()
                 .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_primary)
                 .truncate()
                 .child(row_label.clone()),
@@ -3348,9 +3358,9 @@ impl ShellView {
                 .justify_between()
                 .gap_2()
                 .w_full()
-                .h(px(30.0))
-                .px_2()
-                .rounded_md()
+                .h(px(super::settings_style::FORM_CONTROL_H))
+                .px(px(10.0))
+                .rounded(px(super::settings_style::FORM_RADIUS))
                 .border_1()
                 .border_color(if (focused || picker_open) && enabled {
                     theme.focus_ring
@@ -3470,13 +3480,13 @@ impl ShellView {
             .gap_4()
             .w_full()
             .flex_none()
-            .px_3()
+            .px(px(16.0))
             .py_2p5()
             .child(left)
             .child(
                 div()
                     .flex_none()
-                    .w(px(300.0))
+                    .w(px(super::settings_style::FORM_CONTROL_W))
                     .min_w_0()
                     .flex()
                     .flex_row()
@@ -3598,18 +3608,7 @@ impl ShellView {
         }
         actions = actions.child(close).child(save);
 
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .w_full()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(theme.border)
+        super::settings_style::form_footer(theme)
             .child(left)
             .child(actions)
     }

@@ -13,6 +13,9 @@
 > **2026-12-27 新连接能力工作面（代码已落地；编译与静态门禁已通过（2026-12-27），自动测试通过（2503 passed / 0 failed / 2 ignored），未实机/未验收）**：连接工具栏、快速连接层、编码下拉、断开/本地 shell 标记等视觉与交互约束见 §20 与 [`main-shell.md`](main-shell.md) §25、status §2.17。不新增重样式，沿用现有 tokens/控件密度/按钮/下拉组件。
 > **2026-12-28 本轮交互整改（用户决定；本轮源码改动，已编译未测试未实机）**：终端滚轮即时跟手（默认无 16ms 平滑队列）、Settings 信息架构与可输入数字框/枚举下拉、Session Editor 与 Settings 一致并支持标准单行编辑、菜单统一前导槽与左右工具条分组、MCP 移除非交互式命令执行并改按键式输入 + 仅 SSH 的 SFTP 上传/下载、Windows MSI 卸载询问是否保留数据（默认保留）；规则见 §21 与 [`main-shell.md`](main-shell.md) §26、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.18、[`overview.md`](../architecture/overview.md) 增补。本轮已运行 cargo check --offline --workspace --all-targets 与 cargo build --offline --workspace 并通过，未运行测试或 cargo fmt，未实机、未截图、未验收，不写成已交付/已验证。
 > **2026-12-29 本轮 MCP 会话级授权与 AI 控制视觉整改（用户决定；工作树源码改动；已通过编译检查与相关定向测试，未实机/未截图/未验收）**：MCP 授权由全局锁改为“同一时刻单活动控制（带 `tab_id`）+ 单会话 pending 审批”，grant 按 `(conversation_id, tab_id)` 保存（默认 60 分钟，`mcp_control_grant_minutes` 1–1440）；`request_control` 必带 `tab_id`、`release_control` 仅释放活动控制并保留 grant、用户 Exit（`exit_mcp_control`）结束活动控制并撤销当前 grant；`mcp_consent_timeout_secs`（默认 60，1–3600）由 Host tick 超时自动回复，`mcp_consent_timeout_allow` 默认拒绝、可配允许，超时不持久化全局自动批准，`mcp_auto_approve_control` 保留为全局显式跳过、弹窗移除 “Don’t ask again”；`connect_saved`/`duplicate_session` 改会话级授权（允许后自动授予新 tab 活动控制 + grant，拒绝/超时拒绝不建 tab），新增 `reconnect_session`（工具 18→19）；无窗口时 Host tick 请求开窗（已有窗口不额外开），MCP 异步统一 `handle_mcp_request_with_reply`；Settings→MCP 新增会话授权有效期/审批超时（文本框）/超时处理（拒绝/允许下拉）；UI 改静态顶部 2px accent 细线 + 右上头像/名称胶囊、中性底状态栏 chip、500px 授权弹窗、头像 data URI 本地解码并缓存。规则见 §22（覆盖 §16/§21 旧 MCP 授权/接管口径，历史保留）与 [`main-shell.md`](main-shell.md) §27、[`yshell-current-status.md`](../product/yshell-current-status.md) §2.20、D75–D77、[`overview.md`](../architecture/overview.md) 2026-12-29 增补。本文仅按当前工作树只读核对，**未实机/未截图/未验收；编译、门禁与测试状态已通过编译检查与相关定向测试，未实机/未截图/未验收**，不写成已交付/已验证。
+> **2026-12-30 墨纸主题与统一表单体系（工作树实现；已通过编译/静态门禁/自动测试与浅深色实机截图）**：全局浅色改“宣纸”（暖石底 + 纸白面 + 石墨字），深色改“墨曜”（冷调墨蓝黑 + 银灰字），默认及 6 个强调色预设统一降饱和；表单页采用左导航分组 + 页头一句话 + 分区卡片 + 五类字段行（开关/选择/输入/动作/只读），Settings 导航重排为“应用 / 访问 / 系统”三组。完整 tokens 与规则见 §23 和 [`form-pages.md`](form-pages.md)；旧 §2.2 的 Zinc 数值与旧 Settings 顺序仅作历史基线；验收证据见 §23.4。
+> **2026-12-31 全应用主壳 chrome 与弹窗体系（工作树实现；已通过 fmt/clippy/全量测试/实机截图）**：主窗口菜单栏 34px、连接工具栏 42px、标签条 38px、状态栏 28px、工具条 40px、Dock 头 34px，标签/导航/状态栏 chip/空态/Quick Connect/About/确认与提示弹窗统一墨纸视觉；认证、Find、快捷键、MCP 授权弹窗统一 12px 浮卡 + 19px 模态标题，或 22px 页头 + 30px 按钮 + 页脚。同日按 design-taste 方法复审：版本号去胶囊、Quick Connect 协议三等分、标题层级拉开（见 §24.4）。
+> **2026-12-31 墨纸深化与深层弹窗统一（工作树实现；已通过 fmt/clippy/全量测试与实机截图）**：落实 §24.4 保留项——常规提示去掉 34px 徽标，状态栏连接态、About 版本区和 Dock 空态去掉容器；版本号/网格/编码/快捷键键列等宽化；Sessions Manager、SFTP 五个原生深层对话框、窗口关闭/退出确认、Folder/Logging/Theme Editor/Private Keys/Quick Commands 统一到同一套页头/浮卡/控件/按钮与 tonal-danger 语义。规则见 §25，证据见 §25.4。
 
 ---
 
@@ -619,3 +622,112 @@ GPUI 0.3.0 **没有控件库、没有 `Theme` 类型、没有设计系统**；�
 ### 22.6 状态与未验证
 
 - 以上为 2026-12-29 用户决定与工作树源码约定；本文只做只读工作树核对，**已运行 cargo check --offline --workspace --all-targets、cargo build --offline --workspace、cargo fmt --all -- --check 及相关定向测试并通过；未运行全量 workspace 测试与 clippy 门禁，未实机、未截图、未验收**，不写成已实现/已交付/已验证。待验证包括 500px 卡片渲染/键盘/翻转、头像 data URI 解码与缓存/回退、Settings 新文本框校验与投影回显、超时由 Host tick 自动回复、无窗口开窗、重连成功及同/新 tab 返回、Exit 撤销与 release 保留语义、未知/空 agent 回退等。
+
+---
+
+## 23. 2026-12-30 墨纸主题与统一表单体系（工作树实现；验收摘要）
+
+> 本节覆盖 §2.2 的旧 Zinc token 数值、§20.8/§21 的旧表单外观与 Settings 历史顺序；旧章节保留作历史记录。完整表单规范见 [`form-pages.md`](form-pages.md)。
+> 实现记录：GPUI 全量测试 1184 passed / 0 failed / 1 ignored；全 workspace 自动测试全部通过（2645 passed / 0 failed / 2 ignored）；GPUI/wire/host/ui 定向 clippy `-D warnings` 通过；Settings、Appearance、Session/Folder Editor 等浅/深色实机截图在 `crates/yshell-gpui/docs/form-ink-paper-*.png`（见 §23.4）。
+
+### 23.1 墨纸双主题
+
+- **宣纸 Light**：`window_bg #ecedea`、`surface_bg/menu_bg/overlay_bg #fafaf8`、`border #dedfd9`、`control_bg #f0f0ec`、`input_bg #ffffff`、`text_primary #1a1c1e`、`text_secondary #454b51`、`text_muted #5e6872`。暖石底托住纸面，主次由明度和发丝线表达，不用冷白 + 纯黑的高对比工具感。
+- **墨曜 Dark**：`window_bg #0d1014`、`surface_bg #141920`、`overlay_bg/menu_bg #1a2029`、`border #27313d`、`control_bg #202732`、`input_bg #0e1319`、`text_primary #e9eef4`、`text_secondary #b5c0cd`、`text_muted #8996a6`。深色不是死黑：底、内容面、浮层三层各有明度台阶，文字用银灰， accent 低饱和。
+- **默认强调色**：雾蓝 light `#2e5d80` / dark `#93b9e0`；白字/黑字与 hover 仍按既有 WCAG 阈值与反色派生规则自动确定。Teal/Purple/Green/Orange/Magenta 五个预设统一降饱和（值见 `form-pages.md` §2.3），并同步 Host 默认强调色与投影。
+- 其余新 token：`control_hover_bg #e5e6e1/#2a3340`、`hover_bg #1a1c1e0f/#eaf2ff0f`、`input_border #c8ccc5/#394555`、`menu_border #d2d4ce/#303b49`、`menu_hover_bg #f1f1ee/#222a35`、`text_disabled #8f969d/#647182`、`tooltip_bg/text #1a1c1e/#fafaf8` 与 `#e9eef4/#0d1014`、`scrim #0b101466/#020406d9`。
+- 状态色：success `#18794e/#5fd39a`、caution `#9c5800/#e8b45f`、critical `#bc2f3a/#f27d82`。终端颜色仍由 Host 终端主题决定，不随 App 主题变。
+- 对比度与层级不降低：继续由 `theme.rs` 单测锁定主文字 AAA、次/说明 AA、accent 与状态色 4.5:1、禁用在 2.5:1 以上且比 muted 更暗、边框可辨、wash 保持柔和。
+
+### 23.2 统一表单组件
+
+- **共享组件**（`view/settings_style.rs`，模块名保留兼容）：`form_nav_rail`、`form_nav_header`、`form_nav_group_label`、`form_nav_item`、`form_page_header`、`form_section`、`group`、`divider`、`toggle_row`、`input_row`、`switch_control`、`form_control_surface`、`form_button`、`form_footer` 等。Settings、Session Editor、Folder Editor 以及其他编辑器共享同一套表面、间距、圆角、按钮与控件高度。
+- **页面骨架**：原生工具窗 full-bleed；左侧 188px 导航（标题 16px semibold + 分组标签 11px + 导航项 34px）；右侧页头（22px 标题 + 可选 12.5px 一句话说明，px 28）→ 卡片分区（标题 12px semibold 在卡片外，卡片 10px 圆角、1px border、surface_bg）→ 56px 页脚（仅必要时显示状态，主按钮最右）。无内层大标题、无 scrim、无重复页名。
+- **字段分类**：Switch（36×20 开关，整行可点）、Choice（32px 高下拉触发框，240px 宽，浮层选项）、Value（32px 高输入框，240–320px；数字短值可用 150px；就地一句校验）、Action（30px 次/危险按钮）、Info（右对齐只读值）；Visual（色板/终端预览）作为特殊子面板。右列跨行对齐，焦点用 1px focus ring 且不因边框宽度改变布局。
+- **按钮**：主按钮 30px 高、6px 圆角、accent 填充；次按钮 `control_bg` + 1px border；危险按钮 `critical` 12% 底/45% 边/文字；小按钮 26px。全应用统一。
+- **Settings 导航**：顺序重排为“应用：通用/外观/终端/SFTP → 访问：安全/MCP → 系统：高级”；导航项增加分组标签。Settings 之外仍按 Host 投影的编辑分区顺序。
+- **Session/Folder Editor**：不再使用旧大标题，页头改为“当前分区名 + 一句话”；导航使用同一组件；内容卡片使用 `form_section`；分区说明、字段说明、空态与校验文案按 §6 收敛。内部子页沿用同一骨架。
+
+### 23.3 文案
+
+- 标题为名词短语，不加“设置/选项”。说明最多一句，只写用户可见结果；删除 Host/投影/草稿/持久化等实现词与复述标签的句子。中文 ≤ 24 字、英文 ≤ 70 字符；范围/单位进短标签或短句；错误写“错在哪 + 怎么办”；即时生效只在易误解处说明一次。中英表同步更新，不新增未入库翻译串。
+
+### 23.4 验收要点
+
+- 浅/深色 Settings 与 Session Editor 截图通过：无黑边、无截断、无重叠、无英文残留长句；左导航分组、页头、分区卡、字段对齐、页脚一致。
+- 主题对比度测试、GPUI 测试、Host/wire 强调色相关测试通过；键盘/焦点/保存/关闭行为不回退。
+- 实机未验项（如 DPI≠1、截图覆盖范围）如实记录，不以单测冒充实机验收。
+- 本轮实机：Windows 96 DPI，隔离 `--config-dir`，最终 `gterm-ui` 构建；`PrintWindow` 输出按可见边框裁切（浅色 Settings 通用 902×647、外观 902×647、Session Editor 762×647；深色同尺寸）。证据：`form-ink-paper-settings-general-{light,dark}.png`、`form-ink-paper-settings-appearance-{light,dark}.png`、`form-ink-paper-editor-general-{light,dark}.png`、`form-ink-paper-folder-new-light.png`、`form-ink-paper-logging-light.png`、`form-ink-paper-proxies-editor-light.png`、`form-ink-paper-private-keys-generate-dark.png`。未覆盖 DPI≠1/多屏/macOS/Linux；Host 动态错误文本保持原文。
+
+---
+
+## 24. 2026-12-31 全应用主壳 chrome 与弹窗体系（工作树实现；验收摘要）
+
+> 本轮把“墨纸”从表单页扩展到整个应用：主窗口 chrome、Dock、标签条、终端框架、状态栏、菜单/右键、快速连接和所有提示类弹窗。原则不变：层级靠表面、发丝线、留白和单一低饱和 accent，不用渐变、Mica、装饰性大色块。
+
+### 24.1 主窗口骨架
+
+- **菜单栏**：高 34px，`surface_bg` 底 + 1px `border` 下边；标题高 28px、左右 10px、6px 圆角、12.5px medium；默认 `text_secondary`，hover `hover_bg` + `text_primary`，打开/键盘焦点 `accent_soft` + `text_primary`；右侧版本号 11px `Consolas` `text_muted`，不加底、边框、内边距或胶囊。
+- **连接工具栏**：高 42px，`window_bg` 底 + 1px `border` 下边；按钮高 30px、圆角 7px、左右 10px、13px medium。主入口 `New Connection` 使用 `accent_soft` 底 + accent 图标/文字；其他按钮透明底、hover `surface_bg` + `border`；操作组间使用 16px 高 1px 竖分隔线；禁用 `text_disabled` 且无 hover。
+- **工具条**：宽 40px，`window_bg` 底，外侧 1px `border`；按钮 30×30、8px 圆角；活动项 `accent_soft` + accent 图标，非活动 `text_muted`，hover `surface_bg`；组间仍是一条居中的短发丝线。
+- **标签条**：高 38px，`window_bg` 底 + 下边 `border`；标签高 30px、左右 10px、8px 圆角、13px；活动标签为 `surface_bg` 纸面 + 1px `border` + `text_primary` + semibold，accent 图标；非活动透明底 + `text_secondary`，hover `hover_bg`；新建按钮 26×26、6px 圆角。
+- **Dock**：面板 `surface_bg`，头部高 34px、左右 12/4px、12px semibold `text_secondary` + 下边发丝线；行 hover `hover_bg`、选中 `accent_soft`/`selection_bg`；底部/侧边 dock 均以 1px `border` 与工作区分界。
+- **工作区**：终端渲染像素不变（Host 决定颜色/网格）；空态/Waiting/No tabs 使用居中 18px 线框图标（无底框/无圆角块）+ 13px medium 标题 + 12px muted 说明 + 可选主按钮，不用整屏平铺文字，也不再把空态做成徽标卡。
+- **状态栏**：高 28px，`surface_bg` + 上边发丝线；左侧连接状态为 6px 状态点 + 11.5px medium `text_primary` 文字，目标文字 muted 并截断，不再套胶囊底/边框；右侧读数为 11.5px `text_muted/secondary`，其中网格尺寸与编码用 `Consolas`，组间距 12px，不在状态栏写操作说明句。
+
+### 24.2 弹窗两类规则
+
+| 类型 | 形态 | 页头 | 内容/页脚 |
+|---|---|---|---|
+| 原生工具窗/全幅提示（Settings、Auth、Find、Shortcuts、Sessions Manager、SFTP 深层对话框、窗口关闭确认、MCP 授权全幅子页、Text/Confirm、About、CloseTabsConfirm） | 无内层卡片/无 scrim/无第二标题栏 | 22px semibold 标题（工具窗）+ 可选一行 12.5px 说明；左对齐，内容左右 28px | 内容按卡片/字段分组；页脚 56px、右侧 30px 按钮（次按钮在左、主按钮/危险按钮最右；Sessions Manager 保留既有 Connect→Close 焦点顺序） |
+| 主窗内浮层（Quick Connect、内嵌确认、MCP 授权卡片、内嵌 Search 等） | 全窗 scrim + 居中模态卡片：`overlay_bg` + 1px `menu_border` + 12px 圆角 + `shadow_lg` + 24px 内边距；宽 380–640px 按内容 | 19px semibold 标题 + 可选 12.5px 说明；常规提示（Search/About/TextPrompt 等）不带徽标；仅认证、MCP 身份、Quick Connect、危险确认等关键场景保留 34px 圆角徽标；右上关闭为 24px ghost 按钮 | 字段统一 32px 高、6px 圆角；弹窗按钮 30px 高、6px 圆角、主/次/危险 tonal；操作栏右对齐、间距 8px |
+
+- **关闭按钮**：统一使用 `close` SVG 图标，不用文本 `×` 作长期主图标（历史 `×` 在后续清理中替换）。
+- **Quick Connect**（主窗内连接层）：卡片宽 600px、圆角 14px、内边距 24px；页头 `link` 徽标 + 22px 标题 + “新建连接”语义副标题（不堆叠额外说明）；协议切换为内凹 segmented track（`window_bg` + 1px border，活动项 `surface_bg` + 6px 圆角 + semibold，三个协议项等分整条轨道），字段左标签 13px、右控件 32px；主操作 Connect 在左，Save as Session 次按钮、Close ghost 靠右；底部快捷键提示 11.5px muted 单行。
+- **认证/授权/确认**：安全动作仍由 Host 决定；不改变默认焦点、Enter 不确认破坏操作、Esc/遮罩取消、不乐观关闭等既有行为。危险类弹窗使用 `critical` 徽标与主危险按钮，不用大面积红底。
+- **菜单/右键/Tooltip**：菜单面 `menu_bg` + `menu_border` + 8px 圆角 + 阴影，面内边距 6px，行高 28px、6px 圆角、hover `menu_hover_bg`、选中 `selection_bg`；tooltip 保持反相中性底 12px，不使用 accent。
+
+### 24.3 实现与验收
+
+- 共享入口：表单 `view/settings_style.rs`；浮层弹窗 `view/dialog_style.rs`（`modal_card`、`header_badge`、`dialog_header`、`modal_actions`）；对话框按钮/输入/页脚继续复用 `settings_style::{form_button, form_control_surface, form_footer}`。
+- 覆盖：主壳 `shell.rs`（菜单栏、连接工具栏、标签条、工具条、Dock 头与空态、状态栏、菜单/右键、Quick Connect、Text/Confirm、About、CloseTabsConfirm）、`auth_dialogs.rs`（password、host-key first/changed、master unlock/set/change/remove/reset、多方式 auth prompt）、`mcp_control.rs`（consent 卡片与状态栏 chip）、`find_dialog.rs`、`shortcuts_window.rs`、`sessions_manager` 等既有窗口通过共享 token 同步换肤；其余低层级确认框/管理器内的内嵌菜单沿用新 token 与既有控件，不逐个改写布局（Sessions Manager 与 SFTP 深层对话框已在 §25 进一步统一）。
+- 验证：`cargo fmt --all -- --check` exit 0；GPUI/wire/host/ui 定向 `clippy --all-targets --all-features -- -D warnings` exit 0；`cargo test --offline --workspace --locked --target-dir target` exit 0（**2645 passed / 0 failed / 2 ignored**，56 个测试二进制）；`cargo build --offline -p yshell-gpui --bin gterm-ui` 通过。
+- 实机证据（Windows 96 DPI，隔离配置，`PrintWindow` 裁切）：`crates/yshell-gpui/docs/chrome-ink-paper-main-{light,dark}.png`、`chrome-ink-paper-quick-connect-{light,dark}.png`、`chrome-ink-paper-find-dark.png`、`chrome-ink-paper-shortcuts-dark.png`、`chrome-ink-paper-about-dark.png`、`chrome-ink-paper-auth-master-dark.png`。MCP 授权弹窗由结构/单元测试覆盖，未在本次实机触发；未验证 DPI≠1、多屏、真实 IME 全量、macOS/Linux。
+
+### 24.4 2026-12-31 design-taste 复审
+
+- **先修最大问题**：菜单栏版本号去掉底/圆角/内边距，只留 11px `Consolas` muted 文字，不再像搜索框；Quick Connect 协议 tab 由靠左定宽改为 `flex_1 + min_w_0` 三等分，消除右侧大段空白；页头从 20px 提到 22px、浮卡标题从 18px 提到 19px，主窗内 Quick Connect/About/手动对话框标题统一 22px，和 13px 正文拉开一级。
+- **保留的克制**：不新增装饰、色彩或卡片层；层级仍靠表面、发丝线、留白和单一低饱和 accent。弹窗徽标与胶囊只承担标识/状态，不做纯装饰。
+- **仍可再深化（后续落实）**：34px 徽标 + 标题的弹窗套路、pill/圆角容器出现频率偏高、“墨纸”的身份更多来自配色而非版式、深层确认框/管理器未统一——这三项已在同日后续 §25 中处理。
+
+---
+
+## 25. 2026-12-31 墨纸深化：少容器、强排版、深层弹窗统一（工作树实现）
+
+> 承接 §24.4 的保留意见。只改视觉结构、组件、字号与间距；不改协议、Host 动作、键盘/焦点路由、默认安全选择与保存语义。
+
+### 25.1 装饰纪律：容器只在有语义时出现
+
+- **徽标只留给关键场景**：`dialog_style::dialog_header` 的 34px 圆角徽标仅用于认证/MCP 身份/Quick Connect/危险确认（CloseTabs、ConfirmPrompt、WindowClose）；Find、About、TextPrompt 等常规浮层改用 `header_text` 的 19px 标题，不带头像/图标底框。空态不再套 34px 圆角徽标。
+- **状态栏连接态去胶囊**：左侧改为 6px 状态点 + 11.5px medium `text_primary` 文字，目标文字 muted；不再使用 `control_bg`/边框/内边距。SYNC/REC/MCP 等真正可点击或状态性的 chip 保留。
+- **About 去版本容器**：版本号从 `control_bg`+边框的圆角框改为普通 12px muted 信息行；Dock 空态从带底框的 34px 徽标改为 18px 线框图标 + 13px medium 标题 + 12px muted 说明。
+- 其余卡片/胶囊保留语义用途：表单分区卡、弹层浮卡、选择轨道、状态 chip、信息分组（8–10px 圆角）和危险提示条；不再给纯说明性内容套圆角框。
+
+### 25.2 墨纸排版身份
+
+- **等宽只用于技术细节**：菜单栏版本号 11px `Consolas` muted；状态栏网格尺寸/编码与快捷键键列用 `Consolas`；路径、权限、指纹、命令示例等既有等宽内容保持。正文、标签和按钮仍用 UI 字体，不用全屏等宽制造“终端感”。
+- **标题层级**：页头 22px semibold、说明 12.5px secondary；浮卡标题 19px semibold；编辑器/深层确认页同样遵守。正文 13px，说明 12px muted。
+- **身份来自结构**：层级靠留白、发丝线、纸面与等宽技术细节表达；不新增装饰色、渐变、阴影堆叠或新字体族。
+
+### 25.3 深层管理器与确认弹窗
+
+- **Sessions Manager**：原生全幅改为 `form_page_header`（22px 标题 + `已保存会话 N` 摘要、28px 内边距）+ 32px 搜索 + 30px 工具按钮 + 10px 圆角列表卡 + 56px `form_footer`；主窗内回退为 `modal_card` + `header_text`（19px）+ 24px `close`。删除确认原生用 22px 页头 + 28px body + 56px footer，回退用 12px 浮卡 + 19px 标题（危险场景保留 critical 徽标）+ 30px 按钮。Connect/Close 的既有焦点顺序与默认焦点保持。
+- **SFTP 原生深层对话框**：`properties_overlay`、`chmod_overlay`、`local_prompt_overlay`、`delete_confirm_overlay`、`conflict_overlay` 统一 22px 页头、28px 正文/页脚内边距、56px 页脚、32px 控件、30px 共享按钮与 tonal danger；按钮/输入/路径等宽/8px 信息分组全部回到共享 vocabulary。窗口高度预算同步到：Properties 480×340、Chmod 480×330、Conflict 520×440、SFTP 本地 prompt/删除 520×380（最小 420×300；SFTP 主对话框最小 440×300）。长路径换行显示但仍受 140px 列表高度 + 滚动约束。
+- **窗口关闭/退出确认**：原生全幅 22px 页头 + 28px body + 56px footer + 30px 按钮；主窗内回退为 `modal_card` + critical 徽标 19px 标题 + `modal_actions`。退出后果/详情收进 8px 圆角 `control_bg` 分组，圆点用 muted；“Don't ask again” 16px 复选框与逻辑不变，默认焦点仍为 Cancel，Enter/Space 不确认破坏动作。
+- **编辑器与 Quick Commands**：Folder Editor、Logging、Theme Editor、Private Keys 子对话框和 Quick Commands 编辑/分组卡的标题统一 22px；Quick Commands 编辑、分组、删除确认使用 `group` + `form_footer` + 30px 共享按钮（删除为 tonal danger），去掉会与 footer 发丝线叠成 2px 的额外分隔线。字段/错误/按钮顺序、id、aria、焦点链与 Host 动作保持。
+
+### 25.4 验证与证据
+
+- `cargo fmt --all -- --check` exit 0；GPUI/wire/host/ui 定向 `clippy --all-targets --all-features -- -D warnings` exit 0；全 workspace `cargo test --offline --workspace --locked --target-dir target` exit 0（**2648 passed / 0 failed / 2 ignored**，56 个测试二进制）。GPUI 单包 **1187 passed / 0 failed / 1 ignored**（新增共享 vocabulary/id 快照与 SFTP 深层结构测试）。
+- 实机证据（Windows 96 DPI，最终构建，隔离配置，`PrintWindow` 裁切）：刷新 `chrome-ink-paper-main-{light,dark}.png`、`chrome-ink-paper-quick-connect-{light,dark}.png`、`chrome-ink-paper-about-dark.png`、`chrome-ink-paper-shortcuts-dark.png`；新增 `chrome-ink-paper-sessions-manager-{light,dark}.png` 与 `chrome-ink-paper-quick-command-editor-light.png`。Settings/Find/Auth 等图未受本轮影响，沿用上一轮；Quick Commands 编辑卡实机已核对。
+- **未实机/边界**：SFTP 五个深层对话框和 WindowClose 确认未在本次真实 Host 流程中逐一触发截图，由结构/单元测试与共享组件覆盖；MCP 授权仍由编译/单测覆盖；真实 IME 全量、DPI≠1、多屏、macOS/Linux 未验证。

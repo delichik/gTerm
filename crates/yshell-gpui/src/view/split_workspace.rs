@@ -59,7 +59,7 @@ pub fn move_to_pane_label(ordinal: usize, title: &str) -> String {
     }
 }
 /// Tab bar height inside one split leaf (same as the single-pane tab strip).
-pub const SPLIT_TABBAR_H: f32 = 34.0;
+pub const SPLIT_TABBAR_H: f32 = 38.0;
 /// Focus ring / leaf outline thickness; the content rectangle is inset by it.
 pub const SPLIT_LEAF_BORDER: f32 = 2.0;
 /// Minimum pointer target (logical px) for a split handle, along its axis.

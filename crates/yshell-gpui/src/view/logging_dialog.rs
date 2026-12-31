@@ -106,17 +106,19 @@
 //!     modal flags), and the root render must attach `on_key_down`, skip the
 //!     terminal scroll handler and paint the overlay while it is visible.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, Rgba, Role, SharedString, Stateful, Toggled, Window,
+    div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, KeyDownEvent, MouseButton, Rgba,
+    Role, SharedString, Stateful, Window,
 };
 use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -134,18 +136,15 @@ pub const START_TIMEOUT_MESSAGE: &str = "Start did not complete. Check the path 
 /// Inline failure shown when a Stop call did not produce a result in time.
 pub const STOP_TIMEOUT_MESSAGE: &str = "Stop did not complete. The log may still be recording.";
 
-/// Warning under the file-name field when the Host reports the file exists.
-pub const OVERWRITE_HINT: &str =
-    "This file already exists. Confirm to overwrite it, or choose another name.";
+/// Warning above the overwrite confirmation switch when the Host reports the
+/// file exists.
+pub const OVERWRITE_HINT: &str = "Confirm overwrite, or choose another name.";
 /// Warning banner shown while "Record input" is on.
-pub const INPUT_WARNING: &str =
-    "Local input (including passwords) is logged in plain text. Confirm before enabling.";
+pub const INPUT_WARNING: &str = "Local input, including passwords, is logged in plain text.";
 /// Label of the separate confirmation switch for recording local input.
 pub const INPUT_CONFIRM_LABEL: &str = "I understand local input will be recorded";
 /// Hint under "Record input" (from the Slint dialog).
 pub const INPUT_HINT: &str = "Starts from now — existing scrollback is not written.";
-/// Hint under the Directory field (from the Slint dialog).
-pub const DIRECTORY_HINT: &str = "Default: the last used folder, or the configured logs directory.";
 
 // ---------------------------------------------------------------------------
 // View model (pure mirror of the wire projection)
@@ -1222,13 +1221,11 @@ impl LoggingDialogState {
 enum LoggingButtonKind {
     Primary,
     Secondary,
-    Critical,
 }
 
-/// One dialog button: 28 px tall, 4 px radius, accent fill for the primary
-/// action, neutral `control_bg` for secondary and `critical` fill for the
-/// destructive action. Disabled buttons have no hover, no click handler, no
-/// pointer cursor and a dimmed fill.
+/// One dialog button on the shared 30 px form-button system: accent primary or
+/// neutral secondary. Disabled buttons use the disabled text tier with no
+/// hover, click handler or pointer cursor.
 fn logging_button(
     id: &'static str,
     label: &'static str,
@@ -1239,106 +1236,24 @@ fn logging_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let mut button = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(i18n::t(label))
-        // E4: real AccessKit disabled state while the action is gated.
-        .aria_disabled(!enabled)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs();
-    if focused {
-        button = button.border_1().border_color(theme.focus_ring);
-    }
-    button = match kind {
-        LoggingButtonKind::Primary => button
-            .bg(theme.accent)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.accent_text),
-        LoggingButtonKind::Secondary => {
-            button.bg(theme.control_bg).text_color(theme.text_secondary)
-        }
-        LoggingButtonKind::Critical => button
-            .bg(theme.critical)
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.accent_text),
+    let label = i18n::t(label);
+    let tone = match kind {
+        LoggingButtonKind::Primary => settings_style::FormButtonTone::Primary,
+        LoggingButtonKind::Secondary => settings_style::FormButtonTone::Secondary,
     };
-    if enabled {
-        button = button
-            .cursor_pointer()
-            .hover(move |style| match kind {
-                LoggingButtonKind::Primary => style.bg(theme.accent_hover),
-                LoggingButtonKind::Secondary => style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary),
-                LoggingButtonKind::Critical => style.opacity(0.9),
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    cx.stop_propagation();
-                    on_click(this, window, cx);
-                }),
-            );
-    } else {
-        button = button.opacity(0.5).cursor_not_allowed();
-    }
-    // E4: delayed hover hint mirrors the localized accessible label.
-    accessibility::with_tooltip(
-        button.child(i18n::t(label)),
-        SharedString::from(i18n::t(label)),
+    let button = settings_style::form_button(
+        SharedString::from(id),
+        label,
+        label,
+        tone,
+        focused,
+        enabled,
         theme,
-    )
-}
-
-/// Whole-row on/off switch (Settings dialog idiom): `Role::Switch` +
-/// `aria_toggled`, switch control on the right.
-fn switch_control(theme: &Theme, on: bool) -> Div {
-    div()
-        .flex_none()
-        .w(px(32.0))
-        .h(px(18.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(if on { theme.accent } else { theme.control_bg })
-        .border_1()
-        .border_color(if on { theme.accent } else { theme.border })
-        .flex()
-        .flex_row()
-        .items_center()
-        .when(on, |el| el.justify_end())
-        .when(!on, |el| el.justify_start())
-        .child(div().size(px(12.0)).rounded_full().bg(if on {
-            theme.accent_text
-        } else {
-            theme.text_muted
-        }))
-}
-
-fn switch_with_label(theme: &Theme, on: bool) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .flex_none()
-        .child(switch_control(theme, on))
-        .child(
-            div()
-                .text_xs()
-                .text_color(if on {
-                    theme.text_primary
-                } else {
-                    theme.text_muted
-                })
-                .child(if on { i18n::t("On") } else { i18n::t("Off") }),
-        )
+        cx,
+        on_click,
+    );
+    // E4: delayed hover hint mirrors the localized accessible label.
+    accessibility::with_tooltip(button, SharedString::from(label), theme)
 }
 
 /// Selected-state radio dot.
@@ -1363,65 +1278,7 @@ fn radio_dot(theme: &Theme, selected: bool) -> Div {
     }
 }
 
-/// A fixed-width label cell shared by the form rows (Directory / File name /
-/// Format / Timestamp / Record input).
-fn logging_label_cell(label: &'static str, theme: &Theme) -> Div {
-    div()
-        .w(px(104.0))
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .child(i18n::t(label)),
-        )
-        .child(div().text_xs().text_color(theme.critical).child("*"))
-}
-
-/// A form row: label column + flexible control column.
-fn logging_form_row(
-    label: &'static str,
-    required: bool,
-    control: impl IntoElement,
-    theme: &Theme,
-) -> Div {
-    let label_cell = if required {
-        logging_label_cell(label, theme)
-    } else {
-        div()
-            .w(px(104.0))
-            .flex_none()
-            .text_xs()
-            .text_color(theme.text_secondary)
-            .child(i18n::t(label))
-    };
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .w_full()
-        .flex_none()
-        .child(label_cell)
-        .child(div().flex_1().min_w_0().child(control))
-}
-
-/// Indented hint line under a form row (aligned with the control column).
-fn logging_hint(text: impl Into<SharedString>, theme: &Theme) -> Div {
-    div()
-        .w_full()
-        .flex_none()
-        .pl(px(116.0))
-        .text_xs()
-        .text_color(theme.text_muted)
-        .child(text.into())
-}
-
-/// Indented red error line with a warning glyph.
+/// Red error line with a warning glyph (12 px, wraps under the control column).
 fn logging_error_line(text: &str, theme: &Theme) -> Div {
     div()
         .flex()
@@ -1429,18 +1286,20 @@ fn logging_error_line(text: &str, theme: &Theme) -> Div {
         .items_start()
         .gap_1p5()
         .w_full()
+        .min_w_0()
         .flex_none()
-        .pl(px(116.0))
         .child(
             div()
                 .flex_none()
+                .pt(px(1.0))
                 .child(icons::icon("warning", 13.0, theme.critical)),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_xs()
+                .whitespace_normal()
+                .text_size(px(12.0))
                 .text_color(theme.critical)
                 .child(SharedString::from(
                     crate::view::language::localize_logging_dialog_error(text),
@@ -1448,34 +1307,56 @@ fn logging_error_line(text: &str, theme: &Theme) -> Div {
         )
 }
 
-/// Section heading inside the body ("Destination", "Options").
-fn logging_section_title(title: &'static str, theme: &Theme) -> Div {
-    div()
-        .w_full()
-        .flex_none()
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.text_primary)
-        .child(i18n::t(title))
-}
-
-/// Caution-wash panel used by the overwrite prompt and the local-input
-/// warning.
-fn logging_caution_box(theme: &Theme) -> Div {
+/// Error row under a form field: aligned with the shared 280 px control column.
+fn logging_error_row(text: &str, theme: &Theme) -> Div {
     div()
         .flex()
-        .flex_col()
+        .flex_row()
+        .gap_4()
+        .w_full()
+        .flex_none()
+        .px(px(16.0))
+        .pb_2p5()
+        .child(div().flex_1().min_w_0())
+        .child(
+            div()
+                .flex_none()
+                .w(px(settings_style::FORM_CONTROL_W))
+                .min_w_0()
+                .child(logging_error_line(text, theme)),
+        )
+}
+
+/// Full-width caution line (overwrite prompt / local-input warning) that sits
+/// inside a section card directly above its confirmation switch row.
+fn logging_warning_line(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
         .gap_2()
         .w_full()
         .flex_none()
-        .p_3()
-        .rounded_md()
-        .bg(theme.caution.opacity(0.08))
-        .border_1()
-        .border_color(theme.caution.opacity(0.35))
+        .px(px(16.0))
+        .py_2p5()
+        .child(
+            div()
+                .flex_none()
+                .pt(px(1.0))
+                .child(icons::icon("warning", 14.0, theme.caution)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(12.0))
+                .text_color(theme.caution)
+                .child(text.into()),
+        )
 }
 
-/// Neutral informational banner with a shield icon (read-only notice).
+/// Quiet informational line with a shield icon (read-only notice).
 fn logging_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()
         .flex()
@@ -1484,22 +1365,19 @@ fn logging_note(theme: &Theme, text: impl Into<SharedString>) -> Div {
         .gap_2()
         .w_full()
         .flex_none()
-        .p_2()
-        .rounded_md()
-        .bg(theme.surface_bg)
-        .border_1()
-        .border_color(theme.border)
         .child(
             div()
                 .flex_none()
+                .pt(px(1.0))
                 .child(icons::icon("shield", 14.0, theme.text_muted)),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_xs()
-                .text_color(theme.text_secondary)
+                .whitespace_normal()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
                 .child(text.into()),
         )
 }
@@ -1530,10 +1408,10 @@ fn logging_text_field(
         .items_center()
         .gap_1()
         .w_full()
-        .min_h(px(32.0))
-        .px_3()
-        .py_1()
-        .rounded_md()
+        .min_w_0()
+        .h(px(settings_style::FORM_CONTROL_H))
+        .px(px(10.0))
+        .rounded(px(settings_style::FORM_RADIUS))
         .bg(theme.input_bg)
         .border_1()
         .border_color(if active {
@@ -1589,7 +1467,7 @@ fn logging_text_field(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child(field.placeholder()),
         );
@@ -1600,7 +1478,7 @@ fn logging_text_field(
         el = el.child(super::ime_preedit::field_row(
             value,
             caret,
-            14.0,
+            13.0,
             theme.text_primary,
             theme.accent,
             Rgba {
@@ -1614,123 +1492,12 @@ fn logging_text_field(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child(SharedString::from(value.to_owned())),
         );
     }
     el
-}
-
-/// A switch row inside the 104 px form grid (Timestamp / Record input).
-fn logging_switch_row(
-    id: &'static str,
-    label: &'static str,
-    on: bool,
-    focus_stop: LoggingFocus,
-    focused: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Switch)
-        .aria_label(i18n::t(label))
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .w_full()
-        .flex_none()
-        .min_h(px(28.0))
-        .rounded_md()
-        .when(focused, |el| {
-            el.bg(theme.selection_bg)
-                .border_1()
-                .border_color(theme.focus_ring)
-        })
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.hover_bg))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.logging_dialog.focus = focus_stop;
-                on_click(this, window, cx);
-            }),
-        )
-        .child(
-            div()
-                .w(px(104.0))
-                .flex_none()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .child(i18n::t(label)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(switch_with_label(theme, on)),
-        )
-}
-
-/// Full-width switch row used inside the caution panels (overwrite / input
-/// confirmation): label on the left, switch on the right.
-fn logging_toggle_row(
-    id: &'static str,
-    label: &'static str,
-    on: bool,
-    focus_stop: LoggingFocus,
-    focused: bool,
-    theme: &Theme,
-    cx: &mut Context<ShellView>,
-    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Switch)
-        .aria_label(i18n::t(label))
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .w_full()
-        .flex_none()
-        .min_h(px(28.0))
-        .px_2()
-        .rounded_md()
-        .when(focused, |el| {
-            el.bg(theme.selection_bg)
-                .border_1()
-                .border_color(theme.focus_ring)
-        })
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.hover_bg))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                this.logging_dialog.focus = focus_stop;
-                on_click(this, window, cx);
-            }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.text_primary)
-                .child(i18n::t(label)),
-        )
-        .child(switch_with_label(theme, on))
 }
 
 /// One radio option of the Format row (`Sanitized` / `Raw`).
@@ -1758,11 +1525,13 @@ fn logging_radio(
         .items_center()
         .gap_2()
         .flex_none()
-        .min_h(px(28.0))
-        .px_2()
-        .rounded_md()
+        .w_full()
+        .min_w_0()
+        .h(px(settings_style::FORM_CONTROL_H))
+        .px(px(10.0))
+        .rounded(px(settings_style::FORM_RADIUS))
         .when(focused, |el| {
-            el.bg(theme.selection_bg)
+            el.bg(theme.accent_soft)
                 .border_1()
                 .border_color(theme.focus_ring)
         })
@@ -1779,7 +1548,11 @@ fn logging_radio(
         .child(radio_dot(theme, selected))
         .child(
             div()
-                .text_xs()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.0))
+                .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
                 .text_color(if selected {
                     theme.text_primary
                 } else {
@@ -2048,7 +1821,9 @@ impl ShellView {
         }
     }
 
-    /// Header: "Session Logging" + `Session: <name>` line + × close button.
+    /// In-shell header: shared 22 px page title + one-line session context +
+    /// the × close button. The native tool window uses `form_page_header`
+    /// instead (OS titlebar only, so no inner ×).
     fn logging_dialog_header(
         &self,
         view: &LoggingView,
@@ -2057,9 +1832,9 @@ impl ShellView {
     ) -> Div {
         let pending = self.logging_dialog.pending.is_some();
         let session = view.session_text.trim();
-        let mut title_block = div().flex().flex_col().gap_1().flex_1().min_w_0().child(
+        let mut title_block = div().flex().flex_col().gap_1p5().flex_1().min_w_0().child(
             div()
-                .text_size(px(16.0))
+                .text_size(px(22.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(i18n::t("Session Logging")),
@@ -2067,24 +1842,11 @@ impl ShellView {
         if !session.is_empty() {
             title_block = title_block.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
                     .min_w_0()
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(icons::icon("terminal", 13.0, theme.text_muted)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(logging_session_line(session))),
-                    ),
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(logging_session_line(session))),
             );
         }
 
@@ -2122,18 +1884,20 @@ impl ShellView {
             .flex_none()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .justify_between()
             .gap_3()
             .w_full()
-            .px_5()
-            .pt_4()
-            .pb_3()
+            .px(px(settings_style::FORM_PAGE_PAD_X))
+            .pt(px(24.0))
+            .pb(px(16.0))
             .child(title_block)
             .child(close)
     }
 
-    /// Start form body: Destination + Options.
+    /// Start form body: Destination + Options. Both are shared section cards:
+    /// 13 px label rows with 32 px controls on the right, whole-row switches
+    /// and hairline dividers.
     fn logging_start_form(
         &self,
         view: &LoggingView,
@@ -2141,181 +1905,156 @@ impl ShellView {
         cx: &mut Context<ShellView>,
     ) -> Div {
         let state = &self.logging_dialog;
-        let mut destination = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(logging_section_title("Destination", theme))
-            .child(logging_form_row(
-                "Directory",
-                true,
-                logging_text_field(
-                    "logging-directory",
-                    LoggingField::Directory,
-                    &state.directory,
-                    state.directory_caret,
-                    state.focus == LoggingFocus::Directory,
-                    theme,
-                    cx,
-                ),
+        let focus = state.focus;
+        let mut destination = settings_style::group(theme).child(settings_style::input_row(
+            i18n::t("Directory"),
+            "",
+            true,
+            logging_text_field(
+                "logging-directory",
+                LoggingField::Directory,
+                &state.directory,
+                state.directory_caret,
+                focus == LoggingFocus::Directory,
                 theme,
-            ))
-            .child(logging_hint(i18n::t(DIRECTORY_HINT), theme))
-            .child(logging_form_row(
-                "File name",
-                true,
-                logging_text_field(
-                    "logging-file-name",
-                    LoggingField::FileName,
-                    &state.file_name,
-                    state.file_name_caret,
-                    state.focus == LoggingFocus::FileName,
+                cx,
+            ),
+            false,
+            theme,
+        ));
+        if !view.path_error_text.trim().is_empty() {
+            destination = destination.child(logging_error_row(&view.path_error_text, theme));
+        }
+        destination =
+            destination
+                .child(settings_style::divider(theme))
+                .child(settings_style::input_row(
+                    i18n::t("File name"),
+                    "",
+                    true,
+                    logging_text_field(
+                        "logging-file-name",
+                        LoggingField::FileName,
+                        &state.file_name,
+                        state.file_name_caret,
+                        focus == LoggingFocus::FileName,
+                        theme,
+                        cx,
+                    ),
+                    false,
                     theme,
-                    cx,
-                ),
-                theme,
-            ));
-
+                ));
         if !view.file_name_error_text.trim().is_empty() {
-            destination = destination.child(logging_error_line(&view.file_name_error_text, theme));
+            destination = destination.child(logging_error_row(&view.file_name_error_text, theme));
         }
         if view.file_exists {
-            let mut overwrite = logging_caution_box(theme).child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .w_full()
-                    .flex_none()
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(icons::icon("warning", 14.0, theme.caution)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.caution)
-                            .child(i18n::t(OVERWRITE_HINT)),
-                    ),
-            );
-            overwrite = overwrite.child(logging_toggle_row(
-                "logging-overwrite",
-                "Overwrite the existing file",
-                state.options.overwrite_confirmed,
-                LoggingFocus::Overwrite,
-                state.focus == LoggingFocus::Overwrite,
-                theme,
-                cx,
-                |this, window, cx| this.logging_dialog_toggle_overwrite(window, cx),
-            ));
-            destination = destination.child(overwrite);
-        }
-        if !view.path_error_text.trim().is_empty() {
-            destination = destination.child(logging_error_line(&view.path_error_text, theme));
+            destination = destination
+                .child(settings_style::divider(theme))
+                .child(logging_warning_line(i18n::t(OVERWRITE_HINT), theme))
+                .child(settings_style::toggle_row(
+                    SharedString::from("logging-overwrite"),
+                    SharedString::from(i18n::t("Overwrite the existing file")),
+                    i18n::t("Overwrite the existing file"),
+                    "",
+                    state.options.overwrite_confirmed,
+                    focus == LoggingFocus::Overwrite,
+                    true,
+                    theme,
+                    cx,
+                    Rc::new(|this, window, cx| {
+                        this.logging_dialog.focus = LoggingFocus::Overwrite;
+                        this.logging_dialog_toggle_overwrite(window, cx);
+                    }),
+                ));
         }
 
-        let mut options = div()
+        let format_options = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .w_full()
-            .flex_none()
-            .child(logging_section_title("Options", theme))
-            .child(logging_form_row(
-                "Format",
+            .min_w_0()
+            .child(logging_radio(
+                "logging-format-sanitized",
+                "Sanitized (plain text)",
+                !state.options.raw_format,
+                LoggingFocus::FormatSanitized,
+                focus == LoggingFocus::FormatSanitized,
+                theme,
+                cx,
+                |this, window, cx| this.logging_dialog_set_format(false, window, cx),
+            ))
+            .child(logging_radio(
+                "logging-format-raw",
+                "Raw (with ANSI escapes)",
+                state.options.raw_format,
+                LoggingFocus::FormatRaw,
+                focus == LoggingFocus::FormatRaw,
+                theme,
+                cx,
+                |this, window, cx| this.logging_dialog_set_format(true, window, cx),
+            ));
+        let mut options = settings_style::group(theme)
+            .child(settings_style::input_row(
+                i18n::t("Format"),
+                "",
                 false,
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
-                    .child(logging_radio(
-                        "logging-format-sanitized",
-                        "Sanitized (plain text)",
-                        !state.options.raw_format,
-                        LoggingFocus::FormatSanitized,
-                        state.focus == LoggingFocus::FormatSanitized,
-                        theme,
-                        cx,
-                        |this, window, cx| this.logging_dialog_set_format(false, window, cx),
-                    ))
-                    .child(logging_radio(
-                        "logging-format-raw",
-                        "Raw (with ANSI escapes)",
-                        state.options.raw_format,
-                        LoggingFocus::FormatRaw,
-                        state.focus == LoggingFocus::FormatRaw,
-                        theme,
-                        cx,
-                        |this, window, cx| this.logging_dialog_set_format(true, window, cx),
-                    )),
+                format_options,
+                false,
                 theme,
             ))
-            .child(logging_switch_row(
-                "logging-timestamps",
-                "Timestamp",
+            .child(settings_style::divider(theme))
+            .child(settings_style::toggle_row(
+                SharedString::from("logging-timestamps"),
+                SharedString::from(i18n::t("Timestamp")),
+                i18n::t("Timestamp"),
+                "",
                 state.options.timestamps,
-                LoggingFocus::Timestamps,
-                state.focus == LoggingFocus::Timestamps,
+                focus == LoggingFocus::Timestamps,
+                true,
                 theme,
                 cx,
-                |this, window, cx| this.logging_dialog_toggle_timestamps(window, cx),
+                Rc::new(|this, window, cx| {
+                    this.logging_dialog.focus = LoggingFocus::Timestamps;
+                    this.logging_dialog_toggle_timestamps(window, cx);
+                }),
             ))
-            .child(logging_switch_row(
-                "logging-record-input",
-                "Record input",
+            .child(settings_style::divider(theme))
+            .child(settings_style::toggle_row(
+                SharedString::from("logging-record-input"),
+                SharedString::from(i18n::t("Record input")),
+                i18n::t("Record input"),
+                i18n::t(INPUT_HINT),
                 state.options.include_input,
-                LoggingFocus::RecordInput,
-                state.focus == LoggingFocus::RecordInput,
+                focus == LoggingFocus::RecordInput,
+                true,
                 theme,
                 cx,
-                |this, window, cx| this.logging_dialog_toggle_include_input(window, cx),
-            ))
-            .child(logging_hint(i18n::t(INPUT_HINT), theme));
+                Rc::new(|this, window, cx| {
+                    this.logging_dialog.focus = LoggingFocus::RecordInput;
+                    this.logging_dialog_toggle_include_input(window, cx);
+                }),
+            ));
 
         if state.options.include_input {
-            options = options.child(
-                logging_caution_box(theme)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap_2()
-                            .w_full()
-                            .flex_none()
-                            .child(div().flex_none().child(icons::icon(
-                                "warning",
-                                14.0,
-                                theme.caution,
-                            )))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(theme.caution)
-                                    .child(i18n::t(INPUT_WARNING)),
-                            ),
-                    )
-                    .child(logging_toggle_row(
-                        "logging-input-confirm",
-                        INPUT_CONFIRM_LABEL,
-                        state.options.input_confirmed,
-                        LoggingFocus::InputConfirm,
-                        state.focus == LoggingFocus::InputConfirm,
-                        theme,
-                        cx,
-                        |this, window, cx| this.logging_dialog_toggle_input_confirmed(window, cx),
-                    )),
-            );
+            options = options
+                .child(settings_style::divider(theme))
+                .child(logging_warning_line(i18n::t(INPUT_WARNING), theme))
+                .child(settings_style::toggle_row(
+                    SharedString::from("logging-input-confirm"),
+                    SharedString::from(i18n::t(INPUT_CONFIRM_LABEL)),
+                    i18n::t(INPUT_CONFIRM_LABEL),
+                    "",
+                    state.options.input_confirmed,
+                    focus == LoggingFocus::InputConfirm,
+                    true,
+                    theme,
+                    cx,
+                    Rc::new(|this, window, cx| {
+                        this.logging_dialog.focus = LoggingFocus::InputConfirm;
+                        this.logging_dialog_toggle_input_confirmed(window, cx);
+                    }),
+                ));
         }
 
         div()
@@ -2324,12 +2063,23 @@ impl ShellView {
             .gap_4()
             .w_full()
             .flex_none()
-            .child(destination)
-            .child(options)
+            .child(settings_style::form_section(
+                i18n::t("Destination"),
+                "",
+                destination,
+                theme,
+            ))
+            .child(settings_style::form_section(
+                i18n::t("Options"),
+                "",
+                options,
+                theme,
+            ))
     }
 
-    /// Stop view body: current path, mode / file chips and the read-only Open
-    /// File / Open Folder buttons when the Host reports them as available.
+    /// Stop view body: one section card with the current path, mode / file
+    /// chips and the read-only Open File / Open Folder buttons when the Host
+    /// reports them as available.
     fn logging_stop_view(
         &self,
         view: &LoggingView,
@@ -2357,7 +2107,7 @@ impl ShellView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_sm()
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .child(i18n::t("Recording terminal output to this file:")),
@@ -2376,16 +2126,18 @@ impl ShellView {
             div()
                 .w_full()
                 .flex_none()
-                .px_3()
-                .py_2()
-                .rounded_md()
+                .px(px(10.0))
+                .py_2p5()
+                .rounded(px(settings_style::FORM_RADIUS))
                 .bg(theme.input_bg)
                 .border_1()
                 .border_color(theme.input_border)
                 .child(
                     div()
                         .w_full()
-                        .text_xs()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(13.0))
                         .text_color(path_color)
                         .child(SharedString::from(path_text)),
                 ),
@@ -2438,11 +2190,19 @@ impl ShellView {
             }
             body = body.child(open_row).child(logging_note(
                 theme,
-                "Opening the log file or folder is not available from this dialog in this build.",
+                i18n::t(
+                    "Opening the log file or folder is not available from this dialog in this build.",
+                ),
             ));
         }
 
-        body
+        settings_style::form_section(
+            i18n::t("Logging"),
+            "",
+            settings_style::group(theme)
+                .child(div().w_full().flex_none().px(px(16.0)).py_2p5().child(body)),
+            theme,
+        )
     }
 
     /// Footer: pending / inline error / local Start-gate explanation on the
@@ -2470,9 +2230,9 @@ impl ShellView {
         if let Some(kind) = pending {
             left = left.child(
                 div()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
-                    .child(kind.progress_message()),
+                    .child(i18n::t(kind.progress_message())),
             );
         } else if let Some(error) = inline_error {
             left = left
@@ -2485,7 +2245,7 @@ impl ShellView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(theme.critical)
                         .child(SharedString::from(error)),
                 );
@@ -2500,7 +2260,7 @@ impl ShellView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(color)
                         .child(i18n::t(block.message())),
                 );
@@ -2510,7 +2270,7 @@ impl ShellView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .text_color(theme.text_muted)
                     .child(i18n::t(block.message())),
             );
@@ -2543,7 +2303,7 @@ impl ShellView {
             buttons = buttons.child(logging_button(
                 "logging-stop",
                 stop_label,
-                LoggingButtonKind::Critical,
+                LoggingButtonKind::Primary,
                 stop_enabled,
                 focus == LoggingFocus::StartStop && stop_enabled,
                 theme,
@@ -2569,18 +2329,7 @@ impl ShellView {
             ));
         }
 
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .w_full()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(theme.border)
+        settings_style::form_footer(theme)
             .child(left)
             .child(buttons)
     }
@@ -2604,28 +2353,30 @@ impl ShellView {
         self.logging_dialog.observe_status(&status_text);
         self.logging_dialog.observe_timeout(Instant::now());
 
-        let header = self.logging_dialog_header(&view, theme, cx);
+        // Stage E / E6 (task-86): full-page native Logging window (native
+        // titlebar only; no scrim, card border/shadow or inner ×). It carries
+        // the shared 22 px page header with the session context as its
+        // one-line description; the in-shell fallback keeps its × header.
+        let embedded = self.tool_kind.is_some();
+        let header = if embedded {
+            let session = view.session_text.trim();
+            let description = if session.is_empty() {
+                String::new()
+            } else {
+                logging_session_line(session)
+            };
+            settings_style::form_page_header(i18n::t("Session Logging"), description, theme)
+        } else {
+            self.logging_dialog_header(&view, theme, cx)
+        };
         let body_content = if view.logging_active {
             self.logging_stop_view(&view, theme, cx)
         } else {
             self.logging_start_form(&view, theme, cx)
         };
-        let body = div()
-            .id("logging-body")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .px_5()
-            .pb_4()
-            .overflow_y_scroll()
-            .child(body_content);
+        let body = settings_style::form_content_body("logging-body").child(body_content);
         let footer = self.logging_dialog_footer(&view, theme, cx);
 
-        // Stage E / E6 (task-86): full-page native Logging window (native
-        // titlebar only; no scrim, card border/shadow or duplicate header/×).
-        let embedded = self.tool_kind.is_some();
         let card = div()
             .id("logging-card")
             .role(Role::Dialog)
@@ -2660,7 +2411,7 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(!embedded, |el| el.child(header))
+            .child(header)
             .child(body)
             .child(footer);
 
@@ -2948,7 +2699,7 @@ fn logging_meta(label: &'static str, value: &str, theme: &Theme) -> Div {
         .child(
             div()
                 .flex_none()
-                .text_xs()
+                .text_size(px(12.0))
                 .text_color(theme.text_muted)
                 .child(i18n::t(label)),
         )
@@ -2956,7 +2707,7 @@ fn logging_meta(label: &'static str, value: &str, theme: &Theme) -> Div {
             div()
                 .min_w_0()
                 .truncate()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(value.to_owned())),
         )

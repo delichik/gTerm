@@ -353,12 +353,35 @@ Host Key 的存储/校验键由 `host:port` 改为 `(host, port, algorithm)`；�
 > 状态：全局双主题 + Settings、Session/Folder Editor、Theme Manager 编辑器、Logging、Proxies 编辑器、Private Keys 子表单、Quick Commands 编辑卡片、Known Hosts 添加/编辑表单的视觉/分类/文案统一已落地；仅改 UI 视图与 `yshell-ui` 共享 appearance 颜色，不改协议、Host 动作语义、保存/取消/焦点/键盘路由。设计与组件规范见 [`form-pages.md`](../design/form-pages.md)、[`gpui-design-language.md`](../design/gpui-design-language.md) §23、[`main-shell.md`](../design/main-shell.md) §28。
 
 - **全局主题**：浅色“宣纸” `window_bg #ecedea` / `surface_bg #fafaf8` / `text_primary #1a1c1e`；深色“墨曜” `window_bg #0d1014` / `surface_bg #141920` / `menu_bg #1a2029` / `text_primary #e9eef4`；默认雾蓝 `#2e5d80/#93b9e0`，六个强调色预设统一降饱和并同步 `yshell-ui`、`AppThemeState` 默认及测试。终端颜色仍由 Host 终端主题决定。
-- **统一组件**：`view/settings_style.rs` 提供导航轨/导航项、20px 页头、分区卡片、字段行、36×20 开关、32px 输入/选择框、30px 主/次/危险按钮、共享页脚；分类规则固定为 Switch / Choice / Value / Action / Info + Visual 子面板。
+- **统一组件**：`view/settings_style.rs` 提供导航轨/导航项、22px 页头、分区卡片、字段行、36×20 开关、32px 输入/选择框、30px 主/次/危险按钮、共享页脚；分类规则固定为 Switch / Choice / Value / Action / Info + Visual 子面板。
 - **Settings**：导航重排为“应用（通用/外观/终端/SFTP）→ 访问（安全/MCP）→ 系统（高级）”，旧规格顺序 `General/Appearance/Terminal/Security/MCP/Advanced/SFTP` 废止；各页拆分为语义分区（如终端：交互/回滚/重置，SFTP：文件浏览/传输，MCP：服务器/权限/状态，安全：主密码/已存条目），文案精简且不暴露 Host/投影实现。
 - **编辑器**：Session Editor 与 Folder Editor 统一页头/导航或分区卡片/输入/按钮/页脚并精简 General/Auth 文案；Theme Manager、Logging、Proxies、Private Keys、Quick Commands、Known Hosts 表单采用同一墨纸语言；保留原生工具窗 full-bleed、固定尺寸、焦点链、键盘提交、右键文本菜单、Host 动作与错误/测试反馈槽位。
 - **验证**：`cargo test --offline -p yshell-gpui --target-dir target` **1184 passed / 0 failed / 1 ignored**；全 workspace `cargo test --offline --workspace --locked --target-dir target` 全部通过（**2645 passed / 0 failed / 2 ignored**，56 个测试二进制）；`cargo fmt --all -- --check` 通过；GPUI/wire/host/ui 定向 `clippy --all-targets --all-features -- -D warnings` 通过；`cargo check --offline -p yshell-gpui` 与 `cargo build --offline -p yshell-gpui --bin gterm-ui` 通过。
 - **证据与边界**：实机截图证据 `crates/yshell-gpui/docs/form-ink-paper-*.png`（Windows 96 DPI，隔离配置，`PrintWindow` 按可见边框裁切；浅/深色 Settings 通用+外观、Session Editor 等）；未验证 DPI≠1、多屏、macOS/Linux；未知/动态 Host 错误文本保持原文；Host 投影的 Theme Editor 仅 Name/角色色/ANSI 色，无字体分区；未重建发布物、未 commit/push。
 
+
+### 2.25 2026-12-31 全应用主壳与弹窗视觉升级（用户需求；工作树实现）
+
+> 状态：把“墨纸”扩展到主窗口全部 chrome 与主要弹窗；不改协议、Host 动作、焦点/键盘/默认安全选择等行为。规则和证据见 [`gpui-design-language.md`](../design/gpui-design-language.md) §24、[`main-shell.md`](../design/main-shell.md) §29。（状态栏连接胶囊、Dock 空态徽标与部分深层确认框已由后续 §2.26 深化。）
+
+- **主窗 chrome**：菜单栏 34px、连接工具栏 42px、标签条 38px、状态栏 28px、工具条 40px、Dock 头 34px；菜单标题/纯文字版本号、连接按钮分组与竖分隔、主入口 `accent_soft`、活动标签纸面卡片、工具条 30px/8px 胶囊、带图标的 Dock 头与空态徽标、左连接状态胶囊与右侧 muted 读数统一落地（`shell.rs`/`state.rs`/`split_workspace.rs`）。
+- **弹窗组件**：新增 `view/dialog_style.rs`（12px `modal_card`、34px header badge、19px 标题块、`modal_actions`）；对话框统一 32px 表单控件、30px 主/次/危险 tonal 按钮与页脚。
+- **覆盖**：Quick Connect（600px 浮卡、link 徽标、22px 标题、内凹协议三分段、32px 字段、30px 操作）、About、TextPrompt、ConfirmPrompt、CloseTabsConfirm（原生与内嵌两态）、Find、Keyboard Shortcuts、Auth 五类弹窗、MCP 授权浮卡与状态栏 AI chip；Sessions/Tunnels 等面板继承新 token/空态样式。
+- **行为保持**：Host 投影/动作、默认安全焦点、Enter 不确认破坏动作、Esc/遮罩取消、Tab 环、IME/右键菜单、2s 提交防重、MCP 不乐观关闭、Find/Shortcuts 的全部键盘/状态机保持。
+- **design-taste 复审（同日）**：版本号去胶囊恢复纯 11.5px muted 文字；Quick Connect 协议 tab 等分整条轨道；页面与原生弹窗标题 20→22px、浮卡标题 18→19px（Quick Connect/About 等为 22px）。仍保留的批评与后续方向见 [`gpui-design-language.md`](../design/gpui-design-language.md) §24.4。
+- **验证**：`cargo fmt --all -- --check` exit 0；GPUI/wire/host/ui 定向 `clippy --all-targets --all-features -- -D warnings` exit 0；`cargo test --offline --workspace --locked --target-dir target` exit 0（**2645 passed / 0 failed / 2 ignored**，56 个测试二进制）；`cargo build --offline -p yshell-gpui --bin gterm-ui` 通过。
+- **证据与边界**：`crates/yshell-gpui/docs/chrome-ink-paper-*.png`（主窗浅/深色、Quick Connect 浅/深色、Find、Shortcuts、About、Master Password 认证）；MCP 授权弹窗未在本次实机触发（编译/定向单测覆盖）；真实 IME 全量、DPI≠1、多屏、macOS/Linux 未验证；SFTP/Quick Commands 等更深层确认框与管理器内菜单沿用新 token/既有控件，未逐项重排布局；未重建发布物、未 commit/push。
+
+### 2.26 2026-12-31 墨纸深化与深层弹窗统一（用户需求；工作树实现）
+
+> 状态：落实上一轮 design-taste 复审的三项保留意见——减少装饰徽标/容器、用排版与技术细节强化“墨纸”身份、统一深层管理器与确认弹窗。纯视觉改动，不改协议、Host 动作、键盘/焦点/安全默认。规则和证据见 [`gpui-design-language.md`](../design/gpui-design-language.md) §25、[`main-shell.md`](../design/main-shell.md) §29.4。
+
+- **少容器**：Find/About/TextPrompt 内嵌回退去掉 34px 徽标；状态栏连接态改纯状态点 + 文字；About 版本区去圆角框；Dock 空态去底框；徽标只保留给认证、MCP 身份、Quick Connect 与危险确认。
+- **强排版**：菜单版本号、状态栏网格/编码、快捷键键列使用 `Consolas`；页头/深层编辑器/确认页 22px，浮卡 19px；不改色板、不加装饰。
+- **深层统一**：Sessions Manager（22px 页头/32px 搜索/10px 列表卡/56px 页脚，内嵌回退 `modal_card`）；SFTP Properties/Chmod/本地新建重命名/删除/冲突五个原生对话框（22px 页头、28px 内边距、32px 控件、56px 页脚、30px 按钮与 tonal danger，窗口高度同步调整）；WindowClose 关闭/退出确认（原生页头/页脚或内嵌 critical 浮卡）；Folder/Logging/Theme Editor/Private Keys/Quick Commands 标题与卡片按钮体系统一。
+- **行为保持**：所有 id/aria、Host/本地动作、Tab/焦点顺序、默认 Cancel、Enter/Space 不确认破坏操作、Esc/遮罩、IME/右键菜单、pending/超时与不乐观关闭保持；Quick Commands 编辑/删除仍走 Host 投影。
+- **验证**：`cargo fmt --all -- --check` exit 0；定向 `clippy --all-targets --all-features -- -D warnings` exit 0；`cargo test --offline --workspace --locked --target-dir target` exit 0（**2648 passed / 0 failed / 2 ignored**，56 个测试二进制）；`gterm-ui` 构建通过。新增 GPUI 结构/词汇快照测试 3 项。
+- **证据与边界**：刷新主窗浅/深色、Quick Connect 浅/深色、About、Shortcuts 图；新增 Sessions Manager 浅/深色与 Quick Commands 编辑器浅色图。SFTP 深层对话框与 WindowClose 确认未逐一实机截图（结构/单测覆盖）；MCP 授权、真实 IME 全量、DPI≠1、多屏、macOS/Linux 未验证；未重建发布物、未 commit/push。
 
 ## 3. Stage E 后历史缺口与 Stage F 剩余（**以 §2.6/§2.7 为当前状态**）
 

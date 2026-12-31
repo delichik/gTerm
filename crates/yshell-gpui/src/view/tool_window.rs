@@ -249,8 +249,10 @@ impl ToolWindowKind {
             // Warning line + optional tab list + note + Cancel/Close row.
             ToolWindowKind::CloseTabsConfirm => (480.0, 340.0),
             // Fallback only: [`Self::content_size`] picks conflict / chmod /
-            // properties sizes from the visible SFTP sub-dialog.
-            ToolWindowKind::SftpDialog => (520.0, 360.0),
+            // properties sizes from the visible SFTP sub-dialog. The fallback
+            // matches the tallest (conflict) page now that these dialogs carry
+            // the shared 22 px page header and 56 px footer.
+            ToolWindowKind::SftpDialog => (520.0, 440.0),
             // Compact Quick Commands card window: the dock body (toolbar +
             // inline card + list) fits without the former 760×720 empty area.
             ToolWindowKind::QuickCommands => (480.0, 560.0),
@@ -258,9 +260,11 @@ impl ToolWindowKind {
                 super::shortcuts_window::SHORTCUTS_WINDOW_WIDTH,
                 super::shortcuts_window::SHORTCUTS_WINDOW_HEIGHT,
             ),
-            // New-folder / rename prompt (compact) or delete confirmation with
-            // a bounded path list (tallest) share this window kind.
-            ToolWindowKind::SftpLocalPrompt => (520.0, 340.0),
+            // New-folder / rename prompt or delete confirmation with a bounded
+            // path list (tallest) share this window kind. 380 px keeps the
+            // shared 22 px page header, delete warning and 56 px footer visible
+            // without scrolling when the path list is at its cap.
+            ToolWindowKind::SftpLocalPrompt => (520.0, 380.0),
             // Plugin manager: full plugin list plus panes / settings inside a
             // fixed modal tool window.
             ToolWindowKind::Plugins => (900.0, 620.0),
@@ -291,8 +295,8 @@ impl ToolWindowKind {
             ToolWindowKind::ConfirmPrompt => (360.0, 170.0),
             ToolWindowKind::WindowClose => (420.0, 220.0),
             ToolWindowKind::CloseTabsConfirm => (400.0, 280.0),
-            ToolWindowKind::SftpDialog => (440.0, 240.0),
-            ToolWindowKind::SftpLocalPrompt => (420.0, 260.0),
+            ToolWindowKind::SftpDialog => (440.0, 300.0),
+            ToolWindowKind::SftpLocalPrompt => (420.0, 300.0),
             ToolWindowKind::Plugins => (760.0, 520.0),
             // Fixed-size modeless kinds return above; listed for exhaustiveness.
             ToolWindowKind::Find
@@ -352,13 +356,13 @@ impl ToolWindowKind {
             // height its own content needs (all three bodies scroll, footers
             // stay pinned).
             if state.sftp.conflict.visible {
-                return (520.0, 360.0);
+                return (520.0, 440.0);
             }
             if state.sftp.chmod.visible {
-                return (480.0, 280.0);
+                return (480.0, 330.0);
             }
             if state.sftp.properties.visible {
-                return (480.0, 300.0);
+                return (480.0, 340.0);
             }
             return self.window_size();
         }
@@ -1643,21 +1647,21 @@ mod tests {
         state.sftp.properties.visible = true;
         assert_eq!(
             ToolWindowKind::SftpDialog.content_size(&state),
-            (480.0, 300.0)
+            (480.0, 340.0)
         );
         state.sftp.chmod.visible = true;
         assert_eq!(
             ToolWindowKind::SftpDialog.content_size(&state),
-            (480.0, 280.0)
+            (480.0, 330.0)
         );
         state.sftp.conflict.visible = true;
         assert_eq!(
             ToolWindowKind::SftpDialog.content_size(&state),
-            (520.0, 360.0)
+            (520.0, 440.0)
         );
         // Every dynamic SFTP size is at least the kind's minimum.
         let (min_w, min_h) = ToolWindowKind::SftpDialog.min_size();
-        for size in [(480.0, 300.0), (480.0, 280.0), (520.0, 360.0)] {
+        for size in [(480.0, 340.0), (480.0, 330.0), (520.0, 440.0)] {
             assert!(size.0 >= min_w && size.1 >= min_h);
         }
 

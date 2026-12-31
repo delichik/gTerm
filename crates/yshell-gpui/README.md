@@ -935,3 +935,25 @@ target\debug\gterm-ui-gpui.exe --config-dir <config-dir>
 | [`form-ink-paper-logging-light.png`](docs/form-ink-paper-logging-light.png) | 宣纸浅色 · Logging 启动表单（页头/分区卡片/输入/开关/页脚） | 682×567 |
 | [`form-ink-paper-proxies-editor-light.png`](docs/form-ink-paper-proxies-editor-light.png) | 宣纸浅色 · Proxies 新建表单（分区卡片、协议胶囊、整行开关） | 962×647 |
 | [`form-ink-paper-private-keys-generate-dark.png`](docs/form-ink-paper-private-keys-generate-dark.png) | 墨曜深色 · Private Keys 生成子表单（页头/单一表单卡/共享按钮） | 962×647 |
+
+> 2026-12-31 design-taste 复审将页头从 20px 提到 22px；上表仅 Settings 通用浅/深色随主壳证据一并重拍，其余表单图为该字号微调前一轮（控件、间距与内容不变）。
+
+### 2026-12-31 全应用主壳 chrome 与弹窗视觉（本轮实机证据）
+
+> 规则见 [`docs/design/gpui-design-language.md`](../../docs/design/gpui-design-language.md) §24、[`docs/design/main-shell.md`](../../docs/design/main-shell.md) §29。最终工作树构建（含同日 design-taste 复审修整）、隔离配置目录、Windows 96 DPI 实机 `PrintWindow` 裁切证据。
+
+| 截图 | 内容 | 尺寸 |
+|---|---|---|
+| [`chrome-ink-paper-main-dark.png`](docs/chrome-ink-paper-main-dark.png) | 墨曜深色 · 主窗口（新菜单栏/连接工具栏/标签条/工具条/Dock/无胶囊状态栏/终端） | 1282×832 |
+| [`chrome-ink-paper-main-light.png`](docs/chrome-ink-paper-main-light.png) | 宣纸浅色 · 主窗口 | 1282×832 |
+| [`chrome-ink-paper-quick-connect-dark.png`](docs/chrome-ink-paper-quick-connect-dark.png) | 墨曜深色 · Quick Connect 浮层（关键场景保留 link 徽标、22px 标题、协议三等分、32px 字段） | 1282×832 |
+| [`chrome-ink-paper-quick-connect-light.png`](docs/chrome-ink-paper-quick-connect-light.png) | 宣纸浅色 · Quick Connect 浮层 | 1282×832 |
+| [`chrome-ink-paper-find-dark.png`](docs/chrome-ink-paper-find-dark.png) | 墨曜深色 · Find 窗口（22px 页头、32px 搜索、选项 chips、页脚） | 562×307 |
+| [`chrome-ink-paper-shortcuts-dark.png`](docs/chrome-ink-paper-shortcuts-dark.png) | 墨曜深色 · Keyboard Shortcuts（22px 页头、搜索、范围 segmented、等宽快捷键列、页脚） | 882×627 |
+| [`chrome-ink-paper-about-dark.png`](docs/chrome-ink-paper-about-dark.png) | 墨曜深色 · About 窗口（22px 页头、纯文字版本信息、Close） | 422×247 |
+| [`chrome-ink-paper-auth-master-dark.png`](docs/chrome-ink-paper-auth-master-dark.png) | 墨曜深色 · Master Password 认证窗（卡片化字段、警告、页脚） | 522×367 |
+| [`chrome-ink-paper-sessions-manager-dark.png`](docs/chrome-ink-paper-sessions-manager-dark.png) | 墨曜深色 · Sessions Manager（22px 页头/摘要、32px 搜索、10px 列表卡、56px 页脚） | 882×647 |
+| [`chrome-ink-paper-sessions-manager-light.png`](docs/chrome-ink-paper-sessions-manager-light.png) | 宣纸浅色 · Sessions Manager | 882×647 |
+| [`chrome-ink-paper-quick-command-editor-light.png`](docs/chrome-ink-paper-quick-command-editor-light.png) | 宣纸浅色 · Quick Commands 新建编辑器（22px 标题、共享输入/按钮） | 482×587 |
+
+> 上述图片已用 2026-12-31 墨纸深化后的最终构建重拍（Find/Auth 未受本轮影响，沿用同日早先版本）。规则见 [`gpui-design-language.md`](../../docs/design/gpui-design-language.md) §25 与 [`main-shell.md`](../../docs/design/main-shell.md) §29.4；SFTP 深层对话框与 WindowClose 确认未逐一实机截图（由结构/单元测试与共享组件覆盖）。

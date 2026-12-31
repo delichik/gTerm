@@ -1,11 +1,11 @@
 //! In-shell **Sessions Manager** modal (Stage A / task-39).
 //!
-//! A 960×680 card over a scrim listing the Host's saved-session tree with a
+//! An 880×620 in-shell modal card over a scrim (or the full-bleed native
+//! Sessions Manager tool window) listing the Host's saved-session tree with a
 //! live search field, per-session connection status and row
-//! selection/activation. It replaces the Slint
-//! standalone `SessionManagerWindow` tool window with an in-shell modal built
-//! from the v2 [`Theme`] tokens (same vocabulary as Find / Settings / Session
-//! Editor).
+//! selection/activation. Built from the Ink & Paper [`Theme`] tokens and the
+//! shared `settings_style` / `dialog_style` vocabulary (same forms vocabulary
+//! as Find / Settings / Session Editor).
 //!
 //! ## Data flow (Host authority)
 //!
@@ -84,7 +84,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight,
+    anchored, deferred, div, prelude::*, px, rgba, AnyElement, ClipboardItem, Context, Div,
     KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role, ScrollHandle, SharedString, Stateful,
     Window,
 };
@@ -93,9 +93,11 @@ use yshell_gpui_wire::ShellProjection;
 
 use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
+use super::dialog_style;
 use super::i18n;
 use super::icons;
 use super::session_tree;
+use super::settings_style;
 use super::shell::{
     move_saved_session_to_folder_action, SessionDragPayload, SessionDragPreview, ShellView,
 };
@@ -107,9 +109,10 @@ use crate::terminal_input::quick_connect_prefer_text;
 /// Dialog title / accessible name.
 pub const SESSIONS_MANAGER_TITLE: &str = "Sessions Manager";
 /// Card width in logical pixels. The native Sessions Manager window is exactly
-/// this size: full-bleed content with the same 16 px padding. 880 px still
-/// leaves the tree rows (name + host + status) plenty of room while staying
-/// comfortably inside a 125–150 % DPI laptop's logical work area.
+/// this size: full-bleed content with the shared 28 px page inset and 56 px
+/// footer. 880 px still leaves the tree rows (name + host + status) plenty of
+/// room while staying comfortably inside a 125–150 % DPI laptop's logical work
+/// area.
 pub(crate) const MANAGER_CARD_WIDTH: f32 = 880.0;
 /// Card height in logical pixels; clamps to the window. The native Sessions
 /// Manager window is exactly this size (full-bleed).
@@ -2397,11 +2400,11 @@ impl ShellView {
     /// Destructive delete confirmation card for the Sessions Manager (saved
     /// session or saved folder). Shown **instead of** the manager card while
     /// `confirm_delete` / `confirm_delete_folder` is set, so no row/toolbar
-    /// control can be clicked behind it. Only the explicit red Delete button
-    /// dispatches the Host call (`delete_selected_saved_session([])` /
+    /// control can be clicked behind it. Only the explicit destructive Delete
+    /// button dispatches the Host call (`delete_selected_saved_session([])` /
     /// `delete_saved_folder([id])`); Cancel / Esc / backdrop return to the
     /// manager without a Host call. While the call is in flight both buttons
-    /// are disabled and the card says "Deleting…" until the Host projection
+    /// are disabled and the footer says "Deleting…" until the Host projection
     /// answers (or the timeout clears it with an honest notice on the manager).
     fn sessions_manager_delete_overlay(
         &mut self,
@@ -2437,140 +2440,193 @@ impl ShellView {
                 )
             }
         };
-        let mut card = div()
-            .id("sessions-manager-delete-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title.to_owned()))
-            .occlude()
+        // Body: 13 px warning + optional muted note + the critical reminder.
+        // Shared by the native 28 px page inset and the in-shell card.
+        let mut body = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .min_h_0()
-            .p_4()
-            .when(embedded, |el| {
-                el.size_full()
-                    .min_w_0()
-                    .bg(theme.window_bg)
-                    .overflow_y_scroll()
-            })
-            .when(!embedded, |el| {
-                el.w(px(480.0))
-                    .max_w_full()
-                    .rounded_lg()
-                    .bg(theme.overlay_bg)
-                    .border_1()
-                    .border_color(theme.critical)
-                    .shadow_lg()
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
-                    .flex_none()
-                    .child(icons::icon("warning", icons::ICON_MD, theme.critical))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(title.to_owned())),
-                    ),
-            )
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .px(px(if embedded {
+                settings_style::FORM_PAGE_PAD_X
+            } else {
+                dialog_style::DIALOG_PAD
+            }))
             .child(
                 div()
                     .w_full()
                     .whitespace_normal()
-                    .text_sm()
+                    .text_size(px(13.0))
                     .text_color(theme.text_primary)
                     .child(SharedString::from(warning)),
-            )
-            .when(!note.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .whitespace_normal()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(note)),
-                )
-            })
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(theme.critical)
-                    .child(manager_tr("This cannot be undone.")),
             );
-        if pending {
-            card = card.child(
+        if !note.is_empty() {
+            body = body.child(
                 div()
-                    .id("sessions-manager-delete-pending")
                     .w_full()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.accent)
-                    .child(manager_tr("Deleting…")),
+                    .whitespace_normal()
+                    .text_size(px(12.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(note)),
             );
         }
-        card = card.child(
+        body = body.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
                 .w_full()
-                .flex_none()
-                .child(manager_button(
-                    "sessions-manager-delete-cancel",
-                    "Cancel",
-                    false,
-                    !pending,
-                    !pending && delete_focus == DeleteConfirmFocus::Cancel,
-                    theme,
-                    cx,
-                    move |this, _window, cx| {
-                        if is_session {
-                            this.sessions_manager_cancel_delete(cx);
-                        } else {
-                            this.sessions_manager_cancel_delete_folder(cx);
-                        }
-                    },
-                ))
-                .child(manager_danger_button(
-                    "sessions-manager-confirm-delete",
-                    "Delete",
-                    !pending,
-                    !pending && delete_focus == DeleteConfirmFocus::Delete,
-                    theme,
-                    cx,
-                    move |this, window, cx| {
-                        if is_session {
-                            this.sessions_manager_confirm_delete(window, cx);
-                        } else {
-                            this.sessions_manager_confirm_delete_folder(window, cx);
-                        }
-                    },
-                )),
+                .text_size(px(12.5))
+                .text_color(theme.critical)
+                .child(manager_tr("This cannot be undone.")),
         );
+
+        // Pending status sits on the footer's left until the Host answer
+        // clears it; both buttons stay disabled while the call is in flight.
+        let pending_note = div().flex_none().when(pending, |el| {
+            el.child(
+                div()
+                    .id("sessions-manager-delete-pending")
+                    .flex_none()
+                    .text_size(px(12.0))
+                    .text_color(theme.accent)
+                    .child(manager_tr("Deleting…")),
+            )
+        });
+        let actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .child(manager_button(
+                "sessions-manager-delete-cancel",
+                "Cancel",
+                false,
+                !pending,
+                !pending && delete_focus == DeleteConfirmFocus::Cancel,
+                theme,
+                cx,
+                move |this, _window, cx| {
+                    if is_session {
+                        this.sessions_manager_cancel_delete(cx);
+                    } else {
+                        this.sessions_manager_cancel_delete_folder(cx);
+                    }
+                },
+            ))
+            .child(manager_danger_button(
+                "sessions-manager-confirm-delete",
+                "Delete",
+                !pending,
+                !pending && delete_focus == DeleteConfirmFocus::Delete,
+                theme,
+                cx,
+                move |this, window, cx| {
+                    if is_session {
+                        this.sessions_manager_confirm_delete(window, cx);
+                    } else {
+                        this.sessions_manager_confirm_delete_folder(window, cx);
+                    }
+                },
+            ));
+
+        let card = if embedded {
+            // Native full-bleed page: 22 px header, 28 px body inset and the
+            // shared 56 px form footer (no inner card; OS titlebar is chrome).
+            div()
+                .id("sessions-manager-delete-card")
+                .role(Role::Dialog)
+                .aria_label(title)
+                .occlude()
+                .flex()
+                .flex_col()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme.window_bg)
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .child(settings_style::form_page_header(title, "", theme))
+                .child(
+                    body.flex_1()
+                        .min_h_0()
+                        .pb(px(12.0))
+                        .id("sessions-manager-delete-body")
+                        .overflow_y_scroll(),
+                )
+                .child(
+                    settings_style::form_footer(theme)
+                        .child(pending_note)
+                        .child(actions),
+                )
+        } else {
+            // In-shell fallback: shared 12 px modal card, 34 px critical badge
+            // + 19 px title, 24 px padding, shared 30 px buttons.
+            dialog_style::modal_card(theme)
+                .id("sessions-manager-delete-card")
+                .role(Role::Dialog)
+                .aria_label(title)
+                .occlude()
+                .w(px(480.0))
+                .max_w_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .w_full()
+                        .min_w_0()
+                        .flex_none()
+                        .px(px(dialog_style::DIALOG_PAD))
+                        .pt(px(dialog_style::DIALOG_PAD))
+                        .pb(px(14.0))
+                        .child(dialog_style::dialog_header(
+                            "warning",
+                            dialog_style::DialogBadgeTone::Critical,
+                            title,
+                            "",
+                            theme,
+                        )),
+                )
+                .child(body.pb(px(4.0)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .w_full()
+                        .flex_none()
+                        .px(px(dialog_style::DIALOG_PAD))
+                        .pt(px(16.0))
+                        .pb(px(dialog_style::DIALOG_PAD))
+                        .child(pending_note)
+                        .child(actions),
+                )
+        };
 
         if embedded {
             return div()
@@ -2649,9 +2705,11 @@ impl ShellView {
                 cx,
             ));
         }
-        // Native Sessions Manager window: full-bleed content, native titlebar is
-        // the only titlebar (no inner title/×, no scrim, no rounded card/shadow/
-        // black surround). The in-shell fallback keeps the centered card.
+        // Native Sessions Manager window: full-bleed content with the shared
+        // 22 px page header (title + saved-session summary); the OS titlebar is
+        // the only window chrome (no inner ×, no scrim, no rounded card/shadow).
+        // The in-shell fallback keeps the centered 12 px modal card with the
+        // shared 19 px dialog header and 24 px SVG close.
         let embedded = self.tool_kind.is_some();
         // Read the projection through an O(1) shared-state handle: borrow the
         // tree and manager view for this frame instead of deep-cloning rows and
@@ -2680,65 +2738,57 @@ impl ShellView {
         let reduce_motion = self.state.settings.reduce_motion;
 
         // --- Header ----------------------------------------------------------
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_1()
-                    .min_w_0()
-                    .child(icons::icon("folder", icons::ICON_MD, theme.accent))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(manager_tr(SESSIONS_MANAGER_TITLE)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(format!(
-                                "{} {}",
-                                manager_tr("Saved Sessions"),
-                                view.saved_session_count.max(0)
-                            ))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("sessions-manager-close-x")
-                    .role(Role::Button)
-                    .aria_label(manager_tr("Close"))
-                    .size(px(24.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_color(theme.text_muted)
-                    .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            this.close_sessions_manager(cx);
-                        }),
-                    )
-                    .child("×"),
-            );
+        // Shared 22 px page header in the native window (title + one-line
+        // summary, 28 px inset); shared 19 px dialog header + 24 px SVG close
+        // on the in-shell card. No decorative badge: this is a regular manager.
+        let summary = SharedString::from(format!(
+            "{} {}",
+            manager_tr("Saved Sessions"),
+            view.saved_session_count.max(0)
+        ));
+        let header = if embedded {
+            settings_style::form_page_header(manager_tr(SESSIONS_MANAGER_TITLE), summary, theme)
+        } else {
+            let close = div()
+                .id("sessions-manager-close-x")
+                .role(Role::Button)
+                .aria_label(manager_tr("Close"))
+                .size(px(24.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(settings_style::FORM_RADIUS))
+                .cursor_pointer()
+                .text_color(theme.text_muted)
+                .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.close_sessions_manager(cx);
+                    }),
+                )
+                .child(icons::icon("close", icons::ICON_SM, theme.text_muted));
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .px(px(dialog_style::DIALOG_PAD))
+                .pt(px(dialog_style::DIALOG_PAD))
+                .pb(px(14.0))
+                .child(dialog_style::header_text(
+                    manager_tr(SESSIONS_MANAGER_TITLE),
+                    summary,
+                    theme,
+                ))
+                .child(close)
+        };
 
         // --- Toolbar: search + refresh / expand / collapse / new ------------
         let placeholder = manager_tr("Search sessions");
@@ -2757,10 +2807,9 @@ impl ShellView {
             .gap_2()
             .flex_1()
             .min_w_0()
-            .min_h(px(32.0))
-            .px_3()
-            .py_1()
-            .rounded_md()
+            .h(px(settings_style::FORM_CONTROL_H))
+            .px(px(10.0))
+            .rounded(px(settings_style::FORM_RADIUS))
             .bg(theme.input_bg)
             .border_1()
             .border_color(if focus == SessionsManagerFocus::Search {
@@ -2807,7 +2856,7 @@ impl ShellView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_sm()
+                                .text_size(px(13.0))
                                 .text_color(theme.text_muted)
                                 .child(placeholder),
                         )
@@ -2818,7 +2867,7 @@ impl ShellView {
                     text_edit::line_with_caret(
                         query.as_str(),
                         query_caret,
-                        14.0,
+                        13.0,
                         theme.text_primary,
                         theme.accent,
                         Rgba {
@@ -2831,7 +2880,7 @@ impl ShellView {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
+                        .text_size(px(13.0))
                         .text_color(theme.text_primary)
                         .child(SharedString::from(query.as_str()))
                 },
@@ -2848,13 +2897,17 @@ impl ShellView {
                         .items_center()
                         .justify_center()
                         .rounded_sm()
+                        .border_1()
+                        .border_color(if focus == SessionsManagerFocus::ClearSearch {
+                            theme.focus_ring
+                        } else {
+                            rgba(0x00000000)
+                        })
                         .cursor_pointer()
                         .text_xs()
                         .text_color(theme.text_muted)
                         .when(focus == SessionsManagerFocus::ClearSearch, |el| {
                             el.bg(theme.selection_bg)
-                                .border_1()
-                                .border_color(theme.focus_ring)
                         })
                         .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                         .on_mouse_down(
@@ -2909,7 +2962,7 @@ impl ShellView {
             .flex_1()
             .min_h_0()
             .p_1()
-            .rounded_md()
+            .rounded(px(settings_style::FORM_CARD_RADIUS))
             .border_1()
             .border_color(if focus == SessionsManagerFocus::List {
                 theme.focus_ring
@@ -3027,14 +3080,19 @@ impl ShellView {
                             .flex_none()
                             .pl(indent)
                             .pr_2()
-                            .py_1p5()
-                            .rounded_md()
+                            // Always reserve the 1 px focus hairline so moving
+                            // the cursor never changes the row height.
+                            .py(px(5.0))
+                            .rounded(px(settings_style::FORM_RADIUS))
+                            .border_1()
+                            .border_color(if cursor_here {
+                                theme.focus_ring
+                            } else {
+                                rgba(0x00000000)
+                            })
                             .cursor_pointer()
                             .text_color(theme.text_secondary)
                             .when(selected, |el| el.bg(theme.accent_soft))
-                            .when(cursor_here, |el| {
-                                el.border_1().border_color(theme.focus_ring)
-                            })
                             .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
                             .drag_over::<SessionDragPayload>({
                                 let theme = theme.clone();
@@ -3206,14 +3264,19 @@ impl ShellView {
                     .flex_none()
                     .pl(indent)
                     .pr_2()
-                    .py_1p5()
-                    .rounded_md()
+                    // Always reserve the 1 px focus hairline so moving the
+                    // cursor never changes the row height.
+                    .py(px(5.0))
+                    .rounded(px(settings_style::FORM_RADIUS))
+                    .border_1()
+                    .border_color(if cursor_here {
+                        theme.focus_ring
+                    } else {
+                        rgba(0x00000000)
+                    })
                     .cursor_pointer()
                     .text_color(theme.text_primary)
                     .when(selected, |el| el.bg(theme.accent_soft))
-                    .when(cursor_here, |el| {
-                        el.border_1().border_color(theme.focus_ring)
-                    })
                     .hover(|style| style.bg(theme.hover_bg))
                     // Session rows drag as `SessionDragPayload`; folder rows
                     // above accept the drop and ask the Host to move it.
@@ -3363,72 +3426,94 @@ impl ShellView {
             .child(manager_tr("↑/↓ select · Enter connect · Esc close"));
 
         // --- Footer -----------------------------------------------------------
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .child(manager_button(
-                        "sessions-manager-connect",
-                        "Connect",
-                        false,
-                        connect_enabled,
-                        connect_enabled && focus == SessionsManagerFocus::Connect,
-                        theme,
-                        cx,
-                        |this, window, cx| this.sessions_manager_connect_target(window, cx),
-                    )),
-            )
-            .child(manager_button(
-                "sessions-manager-close",
-                "Close",
-                false,
-                true,
-                focus == SessionsManagerFocus::Close,
-                theme,
-                cx,
-                |this, _window, cx| this.close_sessions_manager(cx),
-            ));
+        // Shared 30 px buttons: Connect is the primary action, Close is
+        // secondary. The native window uses the shared 56 px form footer; the
+        // in-shell card keeps its 24 px card padding around the same row.
+        let connect_button = manager_button(
+            "sessions-manager-connect",
+            "Connect",
+            true,
+            connect_enabled,
+            connect_enabled && focus == SessionsManagerFocus::Connect,
+            theme,
+            cx,
+            |this, window, cx| this.sessions_manager_connect_target(window, cx),
+        );
+        let close_button = manager_button(
+            "sessions-manager-close",
+            "Close",
+            false,
+            true,
+            focus == SessionsManagerFocus::Close,
+            theme,
+            cx,
+            |this, _window, cx| this.close_sessions_manager(cx),
+        );
+        let footer = if embedded {
+            settings_style::form_footer(theme)
+                .child(connect_button)
+                .child(close_button)
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .w_full()
+                .flex_none()
+                .px(px(dialog_style::DIALOG_PAD))
+                .pt(px(12.0))
+                .pb(px(dialog_style::DIALOG_PAD))
+                .child(connect_button)
+                .child(close_button)
+        };
 
-        // --- Card + scrim -----------------------------------------------------
-        let card = div()
+        // --- Body: toolbar / list / notice / hint -----------------------------
+        // Native: 28 px page inset below the shared page header. In-shell:
+        // 24 px card padding inside the shared 12 px modal card.
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(if embedded {
+                settings_style::FORM_PAGE_PAD_X
+            } else {
+                dialog_style::DIALOG_PAD
+            }))
+            .when(embedded, |el| el.pb(px(12.0)))
+            .child(toolbar)
+            .child(list)
+            .child(summary_row)
+            .child(hint);
+
+        // --- Surface: full-bleed native page or floating in-shell card --------
+        let surface = if embedded {
+            div()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme.window_bg)
+                .overflow_hidden()
+        } else {
+            dialog_style::modal_card(theme)
+                .w(px(MANAGER_CARD_WIDTH))
+                .h(px(MANAGER_CARD_HEIGHT))
+                .max_w_full()
+                .max_h_full()
+                .overflow_hidden()
+        };
+        let card = surface
             .id("sessions-manager-card")
             .role(Role::Dialog)
             .aria_label(manager_tr(SESSIONS_MANAGER_TITLE))
             .occlude()
             .flex()
             .flex_col()
-            .gap_3()
             .min_h_0()
-            .p_4()
-            .when(embedded, |el| {
-                el.size_full()
-                    .min_w_0()
-                    .bg(theme.window_bg)
-                    .overflow_hidden()
-            })
-            .when(!embedded, |el| {
-                el.w(px(MANAGER_CARD_WIDTH))
-                    .h(px(MANAGER_CARD_HEIGHT))
-                    .max_w_full()
-                    .max_h_full()
-                    .rounded_lg()
-                    .bg(theme.overlay_bg)
-                    .border_1()
-                    .border_color(theme.menu_border)
-                    .shadow_lg()
-                    .overflow_hidden()
-            })
             // Button/row listeners run first in the bubble phase; this handler
             // then stops the event before it reaches the scrim's close click.
             .on_mouse_down(
@@ -3443,13 +3528,11 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            // Native window: the title lives in the OS titlebar and the close
-            // affordance is the native OS ×; never duplicate them in content.
-            .when(!embedded, |el| el.child(header))
-            .child(toolbar)
-            .child(list)
-            .child(summary_row)
-            .child(hint)
+            // The header is always rendered: shared 22 px page header on the
+            // native full-bleed page, shared 19 px dialog header + 24 px SVG
+            // close on the in-shell card.
+            .child(header)
+            .child(body)
             .child(footer);
 
         if embedded {
@@ -4040,7 +4123,9 @@ fn inline_rename_field(
         ))
 }
 
-/// Square icon-only toolbar button with an accessible name and tooltip.
+/// Square 30 px icon-only toolbar button (6 px radius, hairline reserved so
+/// the focused ring never shifts the layout) with an accessible name and
+/// tooltip.
 fn manager_icon_button(
     id: &'static str,
     icon_name: &'static str,
@@ -4054,17 +4139,19 @@ fn manager_icon_button(
         .id(id)
         .role(Role::Button)
         .aria_label(manager_tr(aria))
-        .size(px(28.0))
+        .size(px(30.0))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded_md()
-        .when(focused, |el| {
-            el.bg(theme.selection_bg)
-                .border_1()
-                .border_color(theme.focus_ring)
+        .rounded(px(settings_style::FORM_RADIUS))
+        .border_1()
+        .border_color(if focused {
+            theme.focus_ring
+        } else {
+            rgba(0x00000000)
         })
+        .when(focused, |el| el.bg(theme.selection_bg))
         .cursor_pointer()
         .text_color(theme.text_secondary)
         .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
@@ -4079,9 +4166,10 @@ fn manager_icon_button(
     accessibility::with_tooltip(button, SharedString::from(manager_tr(aria)), theme)
 }
 
-/// Modal button. Primary = accent fill; secondary = neutral control. Disabled
-/// buttons are dimmed, show a not-allowed cursor and have no
-/// click handler (so no Host call can fire).
+/// Modal button backed by the shared 30 px Ink & Paper form button: Primary =
+/// accent fill, Secondary = neutral control. Disabled buttons keep the shared
+/// disabled tier, show a not-allowed cursor and have no click handler (so no
+/// Host call can fire). The localized label doubles as the accessible name.
 fn manager_button(
     id: &'static str,
     label: &'static str,
@@ -4092,59 +4180,27 @@ fn manager_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(manager_tr(label))
-        // Real UIA disabled state for gated actions (no selection, pending
-        // call, or in-flight delete); enabled buttons expose Invoke.
-        .aria_disabled(!enabled)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(manager_tr(label));
-    let base = if focused {
-        base.border_1().border_color(theme.focus_ring)
-    } else {
-        base
-    };
-    if !enabled {
-        return base
-            .opacity(0.5)
-            .text_color(theme.text_disabled)
-            .cursor_not_allowed();
-    }
-    let button = if primary {
-        base.bg(theme.accent)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover))
-    } else {
-        base.bg(theme.control_bg)
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            })
-    };
-    button.cursor_pointer().on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, _ev, window, cx| {
-            cx.stop_propagation();
-            on_click(this, window, cx);
-        }),
+    let text = SharedString::from(manager_tr(label));
+    settings_style::form_button(
+        SharedString::from(id),
+        text.clone(),
+        text,
+        if primary {
+            settings_style::FormButtonTone::Primary
+        } else {
+            settings_style::FormButtonTone::Secondary
+        },
+        focused,
+        enabled,
+        theme,
+        cx,
+        on_click,
     )
 }
 
-/// Destructive modal button (critical fill): the Delete request and the
-/// explicit red confirm button. Disabled buttons have no click handler, so no
-/// Host call can fire while the confirmation is pending.
+/// Destructive modal button: shared 30 px danger tone (critical 12% surface +
+/// 45% hairline). Disabled buttons have no click handler, so no Host call can
+/// fire while the confirmation is pending.
 fn manager_danger_button(
     id: &'static str,
     label: &'static str,
@@ -4154,43 +4210,18 @@ fn manager_danger_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(manager_tr(label))
-        .aria_disabled(!enabled)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(manager_tr(label));
-    let base = if focused {
-        base.border_1().border_color(theme.focus_ring)
-    } else {
-        base
-    };
-    if !enabled {
-        return base
-            .opacity(0.5)
-            .text_color(theme.text_disabled)
-            .cursor_not_allowed();
-    }
-    base.bg(theme.critical)
-        .text_color(theme.accent_text)
-        .hover(|style| style.opacity(0.9))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                on_click(this, window, cx);
-            }),
-        )
+    let text = SharedString::from(manager_tr(label));
+    settings_style::form_button(
+        SharedString::from(id),
+        text.clone(),
+        text,
+        settings_style::FormButtonTone::Danger,
+        focused,
+        enabled,
+        theme,
+        cx,
+        on_click,
+    )
 }
 
 #[cfg(test)]
@@ -5003,6 +5034,43 @@ mod tests {
         assert_eq!(manager_tr("Rename"), "Rename");
         assert_eq!(manager_tr("A name is required."), "A name is required.");
         crate::view::i18n::set_active_language(crate::view::language::Language::ZhCn);
+    }
+
+    #[test]
+    fn shared_ink_paper_vocabulary_is_wired_and_ids_stay_addressable() {
+        // Unified form/dialog vocabulary: the native full-bleed page uses the
+        // shared 22 px page header, 56 px form footer and 30 px form buttons;
+        // the in-shell fallback uses the shared 12 px modal card, 19 px header
+        // and 24 px SVG close; the delete confirmation shares both surfaces.
+        let source = include_str!("sessions_manager.rs");
+        let ui = &source[..source.find("#[cfg(test)]").expect("test module")];
+        for call in [
+            "settings_style::form_page_header(",
+            "settings_style::form_footer(",
+            "settings_style::form_button(",
+            "dialog_style::modal_card(",
+            "dialog_style::header_text(",
+            "dialog_style::dialog_header(",
+            "icons::icon(\"close\", icons::ICON_SM",
+        ] {
+            assert!(ui.contains(call), "missing shared vocabulary `{call}`");
+        }
+        for id in [
+            "sessions-manager-card",
+            "sessions-manager-close-x",
+            "sessions-manager-search",
+            "sessions-manager-new-session",
+            "sessions-manager-new-folder",
+            "sessions-manager-list",
+            "sessions-manager-connect",
+            "sessions-manager-close",
+            "sessions-manager-delete-card",
+            "sessions-manager-delete-pending",
+            "sessions-manager-delete-cancel",
+            "sessions-manager-confirm-delete",
+        ] {
+            assert!(ui.contains(id), "missing id `{id}`");
+        }
     }
 }
 

@@ -37,7 +37,8 @@
 //!   explicit click on the red button dispatches `remove_selected_host_key`
 //!   or `clear_all_host_keys`. Esc / Cancel / × / backdrop cancel with no
 //!   Host call. Remove deletes the whole selected `host:port` group (Host
-//!   `persistent_known_hosts.remove(host, port)`), matching the Host warning.
+//!   `persistent_known_hosts.remove_host(host, port)`, all saved algorithms),
+//!   matching the Host warning.
 //!
 //! ## Text inputs / pending
 //!
@@ -107,6 +108,7 @@ use super::accessibility;
 use super::context_menu_anchor::context_menu_origin;
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -1893,6 +1895,33 @@ fn host_keys_button(
     accessibility::with_tooltip(button.child(label), SharedString::from(label), theme)
 }
 
+/// Shared 30px Ink & Paper form button for the Known Hosts add / edit
+/// sub-dialog. Keyboard focus stays on the sub-dialog field (Enter submits,
+/// Esc cancels), so the button itself never carries a focus ring state.
+fn known_hosts_form_button(
+    id: &'static str,
+    label: &'static str,
+    tone: settings_style::FormButtonTone,
+    enabled: bool,
+    theme: &Theme,
+    cx: &mut Context<ShellView>,
+    on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
+) -> Stateful<Div> {
+    let text = SharedString::from(label);
+    let button = settings_style::form_button(
+        SharedString::from(id),
+        text.clone(),
+        text.clone(),
+        tone,
+        false,
+        enabled,
+        theme,
+        cx,
+        on_click,
+    );
+    accessibility::with_tooltip(button, text, theme)
+}
+
 /// Square 28 px icon-only toolbar button with the same v2 styling, disabled
 /// semantics and delayed tooltip as [`host_keys_button`].
 #[allow(clippy::too_many_arguments)]
@@ -2123,9 +2152,12 @@ fn host_keys_input_field(
         .gap_1()
         .w_full()
         .min_h(px(if tall { 118.0 } else { 32.0 }))
-        .px_3()
-        .py_2()
-        .rounded_md()
+        .when(tall, |el| {
+            el.px(px(10.0))
+                .py(px(10.0))
+                .rounded(px(settings_style::FORM_RADIUS))
+        })
+        .when(!tall, |el| el.px_3().py_2().rounded_md())
         .bg(theme.input_bg)
         .border_1()
         .border_color(theme.focus_ring)
@@ -2140,7 +2172,8 @@ fn host_keys_input_field(
                 .min_w_0()
                 .when(!tall, |el| el.truncate())
                 .whitespace_normal()
-                .text_sm()
+                .when(tall, |el| el.text_size(px(13.0)))
+                .when(!tall, |el| el.text_sm())
                 .text_color(theme.text_muted)
                 .child(placeholder),
         );
@@ -2152,7 +2185,7 @@ fn host_keys_input_field(
             text_edit::line_with_caret(
                 value,
                 caret,
-                12.0,
+                13.0,
                 theme.text_primary,
                 theme.accent,
                 theme.accent.opacity(0.32),
@@ -3701,99 +3734,111 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pending = self.known_hosts.pending.is_some();
-        let (title, id, body, cancel_id, submit_id, submit_label, submit_enabled) = match kind {
-            KnownHostsSubdialog::Add => {
-                let title = host_keys_tr(if view.add_edit_mode {
-                    "Edit Known Host"
-                } else {
-                    "Add Known Host"
-                });
-                let host_error = host_keys_host_error_display(&view.add_error_text);
-                let inline_error = self
-                    .known_hosts
-                    .inline_error
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty());
-                let error = if let Some(inline) = inline_error {
-                    Some(inline.to_owned())
-                } else if !host_error.is_empty() {
-                    Some(host_error)
-                } else {
-                    None
-                };
-                let mut body = div()
-                    .id("known-hosts-add-body")
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_5()
-                    .pb_3();
-                body = body
-                    .child(host_keys_input_field(
-                        "known-hosts-add-input",
-                        &self.known_hosts.add_text,
-                        self.known_hosts.add_text_caret,
-                        host_keys_tr(
-                            "Paste a `host:port` entry with an OpenSSH public key or a SHA256 fingerprint.",
-                        ),
-                        host_keys_tr("Add Known Host"),
-                        true,
-                        theme,
-                        cx,
-                    ))
-                    .child(host_keys_hint(
-                        host_keys_tr(
-                            "Paste a `host:port` entry with an OpenSSH public key or a SHA256 fingerprint.",
-                        ),
-                        theme,
-                    ));
-                if let Some(error) = error {
-                    body = body.child(host_keys_error_line(&error, theme));
-                }
-                (
-                    title,
-                    "known-hosts-add-card",
-                    body,
-                    "known-hosts-add-cancel",
-                    "known-hosts-add-save",
-                    if view.add_edit_mode {
-                        host_keys_tr("Save")
+        let is_edit_form = matches!(kind, KnownHostsSubdialog::Add);
+        let (title, subtitle, id, body, cancel_id, submit_id, submit_label, submit_enabled) =
+            match kind {
+                KnownHostsSubdialog::Add => {
+                    let title = host_keys_tr(if view.add_edit_mode {
+                        "Edit Known Host"
                     } else {
-                        host_keys_tr("Add")
-                    },
-                    !pending && !self.known_hosts.add_text.trim().is_empty(),
-                )
-            }
-            KnownHostsSubdialog::Import => {
-                let host_error = host_keys_host_error_display(&view.import_error_text);
-                let inline_error = self
-                    .known_hosts
-                    .inline_error
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty());
-                let error = if let Some(inline) = inline_error {
-                    Some(inline.to_owned())
-                } else if !host_error.is_empty() {
-                    Some(host_error)
-                } else {
-                    None
-                };
-                let mut body = div()
-                    .id("known-hosts-import-body")
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_5()
-                    .pb_3();
-                body = body
+                        "Add Known Host"
+                    });
+                    let subtitle = host_keys_tr(
+                        "Paste a `host:port` entry with an OpenSSH public key or a SHA256 fingerprint.",
+                    );
+                    let host_error = host_keys_host_error_display(&view.add_error_text);
+                    let inline_error = self
+                        .known_hosts
+                        .inline_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty());
+                    let error = if let Some(inline) = inline_error {
+                        Some(inline.to_owned())
+                    } else if !host_error.is_empty() {
+                        Some(host_error)
+                    } else {
+                        None
+                    };
+                    let mut field = div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(host_keys_tr("Host key entry")),
+                        )
+                        .child(host_keys_input_field(
+                            "known-hosts-add-input",
+                            &self.known_hosts.add_text,
+                            self.known_hosts.add_text_caret,
+                            host_keys_tr("host:port <public key or SHA256 fingerprint>"),
+                            host_keys_tr("Host key entry"),
+                            true,
+                            theme,
+                            cx,
+                        ));
+                    if let Some(error) = error {
+                        field = field.child(host_keys_error_line(&error, theme));
+                    }
+                    let body = div()
+                        .id("known-hosts-add-body")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px(px(settings_style::FORM_PAGE_PAD_X))
+                        .pb(px(16.0))
+                        .child(settings_style::group(theme).child(field));
+                    (
+                        title,
+                        subtitle,
+                        "known-hosts-add-card",
+                        body,
+                        "known-hosts-add-cancel",
+                        "known-hosts-add-save",
+                        if view.add_edit_mode {
+                            host_keys_tr("Save")
+                        } else {
+                            host_keys_tr("Add")
+                        },
+                        !pending && !self.known_hosts.add_text.trim().is_empty(),
+                    )
+                }
+                KnownHostsSubdialog::Import => {
+                    let host_error = host_keys_host_error_display(&view.import_error_text);
+                    let inline_error = self
+                        .known_hosts
+                        .inline_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty());
+                    let error = if let Some(inline) = inline_error {
+                        Some(inline.to_owned())
+                    } else if !host_error.is_empty() {
+                        Some(host_error)
+                    } else {
+                        None
+                    };
+                    let mut body = div()
+                        .id("known-hosts-import-body")
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_5()
+                        .pb_3();
+                    body = body
                     .child(host_keys_input_field(
                         "known-hosts-import-input",
                         &self.known_hosts.import_path,
@@ -3810,45 +3855,46 @@ impl ShellView {
                         ),
                         theme,
                     ));
-                if let Some(error) = error {
-                    body = body.child(host_keys_error_line(&error, theme));
+                    if let Some(error) = error {
+                        body = body.child(host_keys_error_line(&error, theme));
+                    }
+                    (
+                        host_keys_tr("Import Known Hosts"),
+                        "",
+                        "known-hosts-import-card",
+                        body,
+                        "known-hosts-import-cancel",
+                        "known-hosts-import-submit",
+                        host_keys_tr("Import"),
+                        !pending && !self.known_hosts.import_path.trim().is_empty(),
+                    )
                 }
-                (
-                    host_keys_tr("Import Known Hosts"),
-                    "known-hosts-import-card",
-                    body,
-                    "known-hosts-import-cancel",
-                    "known-hosts-import-submit",
-                    host_keys_tr("Import"),
-                    !pending && !self.known_hosts.import_path.trim().is_empty(),
-                )
-            }
-            KnownHostsSubdialog::Export => {
-                let host_error = host_keys_host_error_display(&view.export_error_text);
-                let inline_error = self
-                    .known_hosts
-                    .inline_error
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty());
-                let error = if let Some(inline) = inline_error {
-                    Some(inline.to_owned())
-                } else if !host_error.is_empty() {
-                    Some(host_error)
-                } else {
-                    None
-                };
-                let mut body = div()
-                    .id("known-hosts-export-body")
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_5()
-                    .pb_3();
-                body = body
+                KnownHostsSubdialog::Export => {
+                    let host_error = host_keys_host_error_display(&view.export_error_text);
+                    let inline_error = self
+                        .known_hosts
+                        .inline_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty());
+                    let error = if let Some(inline) = inline_error {
+                        Some(inline.to_owned())
+                    } else if !host_error.is_empty() {
+                        Some(host_error)
+                    } else {
+                        None
+                    };
+                    let mut body = div()
+                        .id("known-hosts-export-body")
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_5()
+                        .pb_3();
+                    body = body
                     .child(host_keys_input_field(
                         "known-hosts-export-input",
                         &self.known_hosts.export_path,
@@ -3865,20 +3911,21 @@ impl ShellView {
                         ),
                         theme,
                     ));
-                if let Some(error) = error {
-                    body = body.child(host_keys_error_line(&error, theme));
+                    if let Some(error) = error {
+                        body = body.child(host_keys_error_line(&error, theme));
+                    }
+                    (
+                        host_keys_tr("Export Known Hosts"),
+                        "",
+                        "known-hosts-export-card",
+                        body,
+                        "known-hosts-export-cancel",
+                        "known-hosts-export-submit",
+                        host_keys_tr("Export"),
+                        !pending && !self.known_hosts.export_path.trim().is_empty(),
+                    )
                 }
-                (
-                    host_keys_tr("Export Known Hosts"),
-                    "known-hosts-export-card",
-                    body,
-                    "known-hosts-export-cancel",
-                    "known-hosts-export-submit",
-                    host_keys_tr("Export"),
-                    !pending && !self.known_hosts.export_path.trim().is_empty(),
-                )
-            }
-        };
+            };
         let close = host_keys_close_button(
             "known-hosts-subdialog-close",
             host_keys_tr("Cancel"),
@@ -3887,26 +3934,86 @@ impl ShellView {
             cx,
             |this, window, cx| this.known_hosts_cancel_subdialog(window, cx),
         );
-        let cancel = host_keys_button(
-            cancel_id,
-            host_keys_tr("Cancel"),
-            HostKeysButtonKind::Secondary,
-            !pending,
-            false,
-            theme,
-            cx,
-            |this, window, cx| this.known_hosts_cancel_subdialog(window, cx),
-        );
-        let submit = host_keys_button(
-            submit_id,
-            submit_label,
-            HostKeysButtonKind::Primary,
-            submit_enabled,
-            false,
-            theme,
-            cx,
-            |this, window, cx| this.known_hosts_submit_subdialog(window, cx),
-        );
+        let cancel = if is_edit_form {
+            known_hosts_form_button(
+                cancel_id,
+                host_keys_tr("Cancel"),
+                settings_style::FormButtonTone::Secondary,
+                !pending,
+                theme,
+                cx,
+                |this, window, cx| this.known_hosts_cancel_subdialog(window, cx),
+            )
+        } else {
+            host_keys_button(
+                cancel_id,
+                host_keys_tr("Cancel"),
+                HostKeysButtonKind::Secondary,
+                !pending,
+                false,
+                theme,
+                cx,
+                |this, window, cx| this.known_hosts_cancel_subdialog(window, cx),
+            )
+        };
+        let submit = if is_edit_form {
+            known_hosts_form_button(
+                submit_id,
+                submit_label,
+                settings_style::FormButtonTone::Primary,
+                submit_enabled,
+                theme,
+                cx,
+                |this, window, cx| this.known_hosts_submit_subdialog(window, cx),
+            )
+        } else {
+            host_keys_button(
+                submit_id,
+                submit_label,
+                HostKeysButtonKind::Primary,
+                submit_enabled,
+                false,
+                theme,
+                cx,
+                |this, window, cx| this.known_hosts_submit_subdialog(window, cx),
+            )
+        };
+        let header = if is_edit_form {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .w_full()
+                .flex_none()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(settings_style::form_page_header(title, subtitle, theme)),
+                )
+                .when(self.tool_kind.is_none(), |el| {
+                    el.child(div().flex_none().pt(px(24.0)).pr(px(20.0)).child(close))
+                })
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .px_5()
+                .pt_4()
+                .pb_3()
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                )
+                .when(self.tool_kind.is_none(), |el| el.child(close))
+        };
         let mut card = div()
             .id(id)
             .role(Role::Dialog)
@@ -3945,42 +4052,33 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            // Same sub-page title rule as the confirm card.
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .w_full()
-                    .px_5()
-                    .pt_4()
-                    .pb_3()
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(title),
-                    )
-                    .when(self.tool_kind.is_none(), |el| el.child(close)),
-            )
-            .child(body)
-            .child(div().flex_none().w_full().h(px(1.0)).bg(theme.border))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+            .child(header)
+            .child(body);
+        if is_edit_form {
+            card = card.child(
+                settings_style::form_footer(theme)
                     .justify_end()
                     .gap_2()
-                    .w_full()
-                    .px_5()
-                    .py_3()
                     .child(cancel)
                     .child(submit),
             );
+        } else {
+            card = card
+                .child(div().flex_none().w_full().h(px(1.0)).bg(theme.border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .w_full()
+                        .px_5()
+                        .py_3()
+                        .child(cancel)
+                        .child(submit),
+                );
+        }
         if matches!(kind, KnownHostsSubdialog::Add) && self.tool_kind.is_none() {
             card = card.h(px(400.0));
         }

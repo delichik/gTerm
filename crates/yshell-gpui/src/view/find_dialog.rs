@@ -59,7 +59,9 @@
 //!
 //! ## UI
 //!
-//! * Header: search glyph + `Find in Terminal` + `×` (same close path as Esc).
+//! * Header: native window shows the shared 20 px page title `Find in
+//!   Terminal` (the OS titlebar owns close); the in-shell card shows the
+//!   34 px search badge + 18 px title + ghost `close` (same close path as Esc).
 //! * Query field: always focused, plain text, placeholder switches to
 //!   `Regex (Rust syntax)` when Regular expression is on. Printable keys /
 //!   AltGr / Backspace / Ctrl+V (single-line, control characters dropped) /
@@ -68,8 +70,8 @@
 //!   model); typing/paste/IME commit insert at the caret and replace any
 //!   selection. The field paints the caret at its real position plus a
 //!   selection wash.
-//! * Four checkboxes: Case sensitive, Whole word, Regular expression, Search
-//!   all tabs (`Role::CheckBox`, `aria_toggled`).
+//! * Four 28 px toggle chips: Case sensitive, Whole word, Regular expression,
+//!   Search all tabs (`Role::CheckBox`, `aria_toggled`; accent-soft when on).
 //! * Status line: `"3 matches · 2/3"` (or `"1 match · 1/1"`) from
 //!   `match_count` / 1-based `current_index`; in across mode
 //!   `"3 tabs with matches · 2/3"`. Empty query → a prompt; no hits → "No
@@ -80,8 +82,11 @@
 //!   `-1` = none) is highlighted; clicking a row sends
 //!   `activate_terminal_find_across_match([index])` (the Host activates that
 //!   tab and leaves across mode). Empty list → a prompt/no-match message.
-//! * Footer: **Close**, **Previous**, **Next**, **Search** (primary). Next /
-//!   Previous are dimmed and inert while nothing is navigable.
+//! * Footer: shared 56 px form footer (28 px inset) with **Close** on the left
+//!   and **Previous**, **Next**, **Search** (primary) on the right, all shared
+//!   30 px buttons. Next / Previous are dimmed and inert while nothing is
+//!   navigable. The in-shell fallback uses the same row inside the 24 px card
+//!   padding.
 //!
 //! ## Keyboard / mouse ownership
 //!
@@ -113,8 +118,10 @@ use gpui::{
 use yshell_gpui_wire::{ShellProjection, TerminalFindAcrossRow};
 
 use super::accessibility;
+use super::dialog_style;
 use super::i18n;
 use super::icons;
+use super::settings_style;
 use super::shell::ShellView;
 use super::state::{HostArg, ShellAction};
 use super::text_edit::{self, Caret, Motion};
@@ -845,6 +852,13 @@ impl ShellView {
     /// Full-window scrim + centered Find card. `None` while the dialog is
     /// closed. Painted last by `ShellView::render`; the scrim/card occlude the
     /// shell and stop mouse propagation.
+    ///
+    /// The native Find window is a full-bleed Ink & Paper page: shared 20 px
+    /// page title, 28 px body inset, 32 px field, 28 px option chips and 30 px
+    /// buttons in the shared 56 px footer. The in-shell fallback keeps the
+    /// scrim and the centered 560 px floating card (`overlay_bg` +
+    /// `menu_border` + 12 px radius + shadow) with the dialog badge header and
+    /// a ghost close.
     pub(crate) fn find_dialog_overlay(
         &mut self,
         theme: &Theme,
@@ -854,7 +868,7 @@ impl ShellView {
             return None;
         }
         // Native Find window: full-bleed content, native titlebar is the only
-        // titlebar (no inner title/×, no scrim, no rounded card/shadow/black
+        // titlebar (no inner ×, no scrim, no rounded card/shadow/black
         // surround). The in-shell fallback keeps the historical centered card.
         let embedded = self.tool_kind.is_some();
         // Borrow the projected view / local query for this frame instead of
@@ -864,6 +878,7 @@ impl ShellView {
         let focus = self.find_dialog.focus;
         let summary = find_summary_display_text(view);
         let error = crate::view::language::localize_find_error(&view.error_text);
+        let across_visible = view.across_visible();
         // Next/Previous also require the local buffer to match the committed
         // query and no round trip to be in flight, so they never rotate the
         // previous query's matches while the user is typing a new one.
@@ -872,62 +887,59 @@ impl ShellView {
             && query.as_str() == view.query_text.as_str();
 
         // --- Header ----------------------------------------------------------
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_1()
-                    .min_w_0()
-                    .child(icons::icon("search", icons::ICON_MD, theme.text_secondary))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(i18n::t(FIND_DIALOG_TITLE)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("find-dialog-close-x")
-                    .role(Role::Button)
-                    .aria_label(i18n::t("Close Find dialog"))
-                    .size(px(24.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_color(theme.text_muted)
-                    .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
-                            cx.stop_propagation();
-                            this.close_find_dialog(cx);
-                        }),
-                    )
-                    .child("×"),
-            );
+        // Native tool window: shared 22 px page title (no inner ×; the OS
+        // titlebar owns close). In-shell card: plain 19 px title + ghost close;
+        // search is routine, so it carries no boxed header badge.
+        let header = if embedded {
+            settings_style::form_page_header(i18n::t(FIND_DIALOG_TITLE), "", theme)
+        } else {
+            let close = div()
+                .id("find-dialog-close-x")
+                .role(Role::Button)
+                .aria_label(i18n::t("Close Find dialog"))
+                .size(px(24.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(settings_style::FORM_RADIUS))
+                .cursor_pointer()
+                .text_color(theme.text_muted)
+                .hover(|style| style.bg(theme.hover_bg).text_color(theme.text_primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.close_find_dialog(cx);
+                    }),
+                )
+                .child(icons::icon("close", icons::ICON_SM, theme.text_muted));
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_3()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .px(px(dialog_style::DIALOG_PAD))
+                .pt(px(dialog_style::DIALOG_PAD))
+                .pb(px(14.0))
+                .child(dialog_style::header_text(
+                    i18n::t(FIND_DIALOG_TITLE),
+                    "",
+                    theme,
+                ))
+                .child(close)
+        };
 
-        // --- Query field -----------------------------------------------------
+        // --- Query field (32 px shared control surface) ----------------------
         let placeholder = if view.regex {
             i18n::t("Regex (Rust syntax)")
         } else {
             i18n::t("Search terminal text")
         };
-        let mut field = div()
+        let mut field = settings_style::form_control_surface(theme, focus == FindFocus::Query)
             .id("find-dialog-input")
             .role(Role::TextInput)
             .aria_label(i18n::t("Find what"))
@@ -936,22 +948,6 @@ impl ShellView {
             field = field.aria_value(SharedString::from(query.as_str()));
         }
         let field = field
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .min_h(px(32.0))
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(if focus == FindFocus::Query {
-                theme.focus_ring
-            } else {
-                theme.input_border
-            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
@@ -986,7 +982,7 @@ impl ShellView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_sm()
+                                .text_size(px(13.5))
                                 .text_color(theme.text_muted)
                                 .child(placeholder),
                         )
@@ -995,7 +991,7 @@ impl ShellView {
                     text_edit::line_with_caret(
                         query.as_str(),
                         self.find_dialog.query_caret,
-                        14.0,
+                        13.5,
                         theme.text_primary,
                         theme.accent,
                         Rgba {
@@ -1006,27 +1002,25 @@ impl ShellView {
                 },
             );
 
-        // --- Option checkboxes (2 × 2) ---------------------------------------
+        // --- Option chips: 28 px toggles on one row (wraps only if needed) ---
         let mut options = div()
             .id("find-dialog-options")
             .flex()
-            .flex_col()
-            .gap_1()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
             .w_full()
             .flex_none();
-        for chunk in FindOption::ALL.chunks(2) {
-            let mut row = div().flex().flex_row().items_center().gap_1().w_full();
-            for option in chunk {
-                row = row.child(find_checkbox(
-                    option.element_id(),
-                    *option,
-                    option.is_on(view),
-                    focus == FindFocus::Option(*option),
-                    theme,
-                    cx,
-                ));
-            }
-            options = options.child(row);
+        for option in FindOption::ALL {
+            options = options.child(find_checkbox(
+                option.element_id(),
+                option,
+                option.is_on(view),
+                focus == FindFocus::Option(option),
+                theme,
+                cx,
+            ));
         }
 
         // --- Status / error line ---------------------------------------------
@@ -1047,7 +1041,7 @@ impl ShellView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(12.0))
                         .text_color(theme.critical)
                         .child(SharedString::from(error.as_str())),
                 )
@@ -1056,7 +1050,7 @@ impl ShellView {
             div()
                 .w_full()
                 .flex_none()
-                .text_xs()
+                .text_size(px(12.0))
                 .text_color(if found {
                     theme.text_secondary
                 } else {
@@ -1066,7 +1060,7 @@ impl ShellView {
         };
 
         // --- Across-tabs result list ------------------------------------------
-        let across_section: Option<Div> = if view.across_visible() {
+        let across_section: Option<Div> = if across_visible {
             let mut list = div()
                 .id("find-dialog-across-list")
                 .flex()
@@ -1076,8 +1070,8 @@ impl ShellView {
                 .flex_1()
                 .min_h_0()
                 .max_h(px(ACROSS_LIST_MAX_HEIGHT))
-                .p_1()
-                .rounded_md()
+                .p(px(4.0))
+                .rounded(px(settings_style::FORM_CARD_RADIUS))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.surface_bg)
@@ -1092,13 +1086,32 @@ impl ShellView {
                     div()
                         .flex_1()
                         .w_full()
+                        .min_h_0()
                         .flex()
+                        .flex_col()
                         .items_center()
                         .justify_center()
+                        .gap_2()
                         .px_2()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(empty_text),
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(34.0))
+                                .rounded(px(9.0))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.control_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon("search", icons::ICON_MD, theme.text_muted)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child(empty_text),
+                        ),
                 );
             } else {
                 let selected_index = view.selected_across_index();
@@ -1129,9 +1142,9 @@ impl ShellView {
                         .gap_0p5()
                         .w_full()
                         .flex_none()
-                        .px_2()
-                        .py_1p5()
-                        .rounded_md()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(settings_style::FORM_RADIUS))
                         .cursor_pointer()
                         .when(selected, |el| el.bg(theme.accent_soft))
                         .hover(move |style| {
@@ -1161,7 +1174,7 @@ impl ShellView {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.0))
+                                        .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.text_primary)
                                         .child(SharedString::from(row.title.as_str())),
@@ -1169,7 +1182,7 @@ impl ShellView {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_xs()
+                                        .text_size(px(11.5))
                                         .text_color(theme.text_muted)
                                         .child(SharedString::from(find_count_text(
                                             if row.match_count == 1 {
@@ -1185,7 +1198,7 @@ impl ShellView {
                             div()
                                 .w_full()
                                 .truncate()
-                                .text_xs()
+                                .text_size(px(11.5))
                                 .text_color(theme.text_secondary)
                                 .child(SharedString::from(row.snippet.as_str())),
                         );
@@ -1209,7 +1222,7 @@ impl ShellView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_1p5()
                     .w_full()
                     .min_h_0()
                     .flex_1()
@@ -1221,16 +1234,17 @@ impl ShellView {
                             .justify_between()
                             .gap_2()
                             .w_full()
+                            .flex_none()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_secondary)
                                     .child(i18n::t("Matches in open tabs")),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.5))
                                     .text_color(theme.text_muted)
                                     .child(SharedString::from(count_note)),
                             ),
@@ -1241,75 +1255,124 @@ impl ShellView {
             None
         };
 
-        // --- Footer -----------------------------------------------------------
-        let footer = div()
+        // --- Footer: Close left, Previous / Next / Search right. The native
+        // window uses the shared 56 px form footer; the in-shell card uses the
+        // 24 px card padding.
+        let action_group = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap_2()
-            .w_full()
             .flex_none()
             .child(find_button(
-                "find-dialog-close",
-                "Close",
+                "find-dialog-previous",
+                "Previous",
                 false,
-                true,
-                focus == FindFocus::Close,
+                can_navigate,
+                focus == FindFocus::Previous,
                 theme,
                 cx,
-                |this, _window, cx| this.close_find_dialog(cx),
+                |this, window, cx| this.navigate_find_match(false, window, cx),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_none()
-                    .child(find_button(
-                        "find-dialog-previous",
-                        "Previous",
-                        false,
-                        can_navigate,
-                        focus == FindFocus::Previous,
-                        theme,
-                        cx,
-                        |this, window, cx| this.navigate_find_match(false, window, cx),
-                    ))
-                    .child(find_button(
-                        "find-dialog-next",
-                        "Next",
-                        false,
-                        can_navigate,
-                        focus == FindFocus::Next,
-                        theme,
-                        cx,
-                        |this, window, cx| this.navigate_find_match(true, window, cx),
-                    ))
-                    .child(find_button(
-                        "find-dialog-search",
-                        "Search",
-                        true,
-                        true,
-                        focus == FindFocus::Search,
-                        theme,
-                        cx,
-                        |this, window, cx| this.submit_find_query(window, cx),
-                    )),
-            );
+            .child(find_button(
+                "find-dialog-next",
+                "Next",
+                false,
+                can_navigate,
+                focus == FindFocus::Next,
+                theme,
+                cx,
+                |this, window, cx| this.navigate_find_match(true, window, cx),
+            ))
+            .child(find_button(
+                "find-dialog-search",
+                "Search",
+                true,
+                true,
+                focus == FindFocus::Search,
+                theme,
+                cx,
+                |this, window, cx| this.submit_find_query(window, cx),
+            ));
+        let close_button = find_button(
+            "find-dialog-close",
+            "Close",
+            false,
+            true,
+            focus == FindFocus::Close,
+            theme,
+            cx,
+            |this, _window, cx| this.close_find_dialog(cx),
+        );
+        let footer = if embedded {
+            settings_style::form_footer(theme)
+                .child(close_button)
+                .child(action_group)
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .w_full()
+                .flex_none()
+                .px(px(dialog_style::DIALOG_PAD))
+                .pb(px(dialog_style::DIALOG_PAD))
+                .pt(px(12.0))
+                .child(close_button)
+                .child(action_group)
+        };
 
-        // --- Card + scrim -----------------------------------------------------
-        let mut card = div()
+        // --- Body: 28 px page inset in the native window, 24 px card padding
+        // in the in-shell card. Non-across content scrolls if a long regex
+        // error wraps past the compact window so the footer stays pinned.
+        let mut body = div()
+            .id("find-dialog-body")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .px(px(if embedded {
+                settings_style::FORM_PAGE_PAD_X
+            } else {
+                dialog_style::DIALOG_PAD
+            }))
+            .pb(px(if embedded { 12.0 } else { 14.0 }))
+            .when(!across_visible, |el| el.overflow_y_scroll())
+            .child(field)
+            .child(options)
+            .child(status);
+        if let Some(section) = across_section {
+            body = body.child(section);
+        }
+
+        // --- Surface: full-bleed native page or floating in-shell card --------
+        let surface = if embedded {
+            div()
+                .size_full()
+                .min_w_0()
+                .bg(theme.window_bg)
+                .overflow_hidden()
+        } else {
+            dialog_style::modal_card(theme)
+                .w(px(FIND_CARD_WIDTH))
+                .when(across_visible, |el| el.h(px(FIND_CARD_HEIGHT_ACROSS)))
+                .max_w_full()
+                .max_h_full()
+                .overflow_hidden()
+        };
+        let card = surface
             .id("find-dialog-card")
             .role(Role::Dialog)
             .aria_label(i18n::t(FIND_DIALOG_TITLE))
             .occlude()
             .flex()
             .flex_col()
-            .gap_3()
             .min_h_0()
-            .p_4()
             // Button/row listeners run first in the bubble phase; this handler
             // then stops the event before it reaches the scrim's close click.
             .on_mouse_down(
@@ -1324,36 +1387,9 @@ impl ShellView {
                 MouseButton::Middle,
                 cx.listener(|_this, _ev, _window, cx| cx.stop_propagation()),
             )
-            .when(embedded, |el| {
-                el.size_full()
-                    .min_w_0()
-                    .bg(theme.window_bg)
-                    .overflow_y_scroll()
-            })
-            .when(!embedded, |el| {
-                el.w(px(FIND_CARD_WIDTH))
-                    .when(view.across_visible(), |el| {
-                        el.h(px(FIND_CARD_HEIGHT_ACROSS))
-                    })
-                    .max_w_full()
-                    .max_h_full()
-                    .rounded_lg()
-                    .bg(theme.overlay_bg)
-                    .border_1()
-                    .border_color(theme.menu_border)
-                    .shadow_lg()
-                    .overflow_hidden()
-            })
-            // Native window: the title lives in the OS titlebar and the close
-            // affordance is the native OS ×; never duplicate them in content.
-            .when(!embedded, |el| el.child(header))
-            .child(field)
-            .child(options)
-            .child(status);
-        if let Some(section) = across_section {
-            card = card.child(section);
-        }
-        card = card.child(footer);
+            .child(header)
+            .child(body)
+            .child(footer);
 
         if embedded {
             return Some(
@@ -1629,8 +1665,9 @@ impl ShellView {
 // Local visual helpers (v2 neutral tokens, same vocabulary as Settings/Auth)
 // ---------------------------------------------------------------------------
 
-/// Checkbox row: 14 px check square + label; the whole row is the hit target
-/// and announces `Role::CheckBox` + `aria_toggled`. Clicking sends the toggle
+/// Option chip: 28 px high, 6 px radius; accent-soft + semibold when on and a
+/// 1 px focus ring when focused. The whole chip is the hit target and
+/// announces `Role::CheckBox` + `aria_toggled`. Clicking sends the toggle
 /// through [`ShellView::apply_find_option`] (which may commit a pending query
 /// first).
 fn find_checkbox(
@@ -1641,40 +1678,48 @@ fn find_checkbox(
     theme: &Theme,
     cx: &mut Context<ShellView>,
 ) -> Stateful<Div> {
-    let check = div()
-        .flex_none()
-        .size(px(14.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .border_1()
-        .border_color(if on { theme.accent } else { theme.border })
-        .bg(if on { theme.accent } else { theme.input_bg })
-        .text_size(px(10.0))
-        .text_color(theme.accent_text)
-        .when(on, |el| el.child("✓"));
+    let label = i18n::t(option.label());
+    let hover_bg = if on {
+        theme.accent_soft
+    } else {
+        theme.control_hover_bg
+    };
     let row = div()
         .id(id)
         .role(Role::CheckBox)
-        .aria_label(i18n::t(option.label()))
+        .aria_label(label)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .flex()
+        .flex_none()
         .flex_row()
         .items_center()
-        .gap_2()
-        .flex_1()
-        .min_w_0()
         .h(px(28.0))
-        .px_2()
-        .rounded_md()
-        .when(focused, |el| {
-            el.bg(theme.selection_bg)
-                .border_1()
-                .border_color(theme.focus_ring)
+        .px(px(10.0))
+        .rounded(px(settings_style::FORM_RADIUS))
+        .border_1()
+        .border_color(if focused {
+            theme.focus_ring
+        } else if on {
+            theme.accent.opacity(0.45)
+        } else {
+            theme.border
         })
+        .bg(if on {
+            theme.accent_soft
+        } else if focused {
+            theme.selection_bg
+        } else {
+            theme.control_bg
+        })
+        .text_size(px(12.5))
+        .text_color(if on {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        })
+        .when(on, |el| el.font_weight(FontWeight::SEMIBOLD))
         .cursor_pointer()
-        .hover(|style| style.bg(theme.hover_bg))
+        .hover(move |style| style.bg(hover_bg))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, window, cx| {
@@ -1682,23 +1727,16 @@ fn find_checkbox(
                 this.apply_find_option(option, !on, window, cx);
             }),
         )
-        .child(check)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(13.0))
-                .text_color(theme.text_primary)
-                .child(i18n::t(option.label())),
-        );
-    // E4: delayed hover hint mirrors the checkbox label.
-    accessibility::with_tooltip(row, SharedString::from(i18n::t(option.label())), theme)
+        .child(label);
+    // E4: delayed hover hint mirrors the option label.
+    accessibility::with_tooltip(row, SharedString::from(label), theme)
 }
 
-/// Modal footer button. Primary = accent fill (Search); secondary = neutral
-/// control. Disabled buttons are dimmed, show a not-allowed cursor and have no
-/// click handler (so no Host call can fire).
+/// Modal footer button: the shared 30 px Ink & Paper form button (primary
+/// accent fill for Search, neutral secondary otherwise), keeping the localized
+/// aria label and tooltip. Disabled buttons keep the disabled tier, show a
+/// not-allowed cursor and have no click handler (so no Host call can fire).
+#[allow(clippy::too_many_arguments)]
 fn find_button(
     id: &'static str,
     label: &'static str,
@@ -1709,59 +1747,23 @@ fn find_button(
     cx: &mut Context<ShellView>,
     on_click: impl Fn(&mut ShellView, &mut Window, &mut Context<ShellView>) + 'static,
 ) -> Stateful<Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(i18n::t(label))
-        // E4: real AccessKit disabled state for Next/Previous/Search while the
-        // Host reports no matches or a pending query.
-        .aria_disabled(!enabled)
-        .h(px(28.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .rounded_md()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(i18n::t(label));
-    let base = if focused {
-        base.border_1().border_color(theme.focus_ring)
-    } else {
-        base
-    };
-    if !enabled {
-        return accessibility::with_tooltip(
-            base.opacity(0.5).cursor_not_allowed(),
-            SharedString::from(i18n::t(label)),
-            theme,
-        );
-    }
-    let button = if primary {
-        base.bg(theme.accent)
-            .text_color(theme.accent_text)
-            .hover(|style| style.bg(theme.accent_hover))
-    } else {
-        base.bg(theme.control_bg)
-            .text_color(theme.text_secondary)
-            .hover(|style| {
-                style
-                    .bg(theme.control_hover_bg)
-                    .text_color(theme.text_primary)
-            })
-    };
-    accessibility::with_tooltip(
-        button.cursor_pointer().on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _ev, window, cx| {
-                cx.stop_propagation();
-                on_click(this, window, cx);
-            }),
-        ),
-        SharedString::from(i18n::t(label)),
+    let text = SharedString::from(i18n::t(label));
+    let button = settings_style::form_button(
+        SharedString::from(id),
+        text.clone(),
+        text.clone(),
+        if primary {
+            settings_style::FormButtonTone::Primary
+        } else {
+            settings_style::FormButtonTone::Secondary
+        },
+        focused,
+        enabled,
         theme,
-    )
+        cx,
+        on_click,
+    );
+    accessibility::with_tooltip(button, text, theme)
 }
 
 #[cfg(test)]
